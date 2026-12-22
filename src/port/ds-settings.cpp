@@ -1434,6 +1434,21 @@ uint32_t RandoSalaKey(int seed, int difficulty, bool cross) {
 	return SalaFnv("rnet1|" + std::to_string(seed) + "|" + std::to_string(difficulty) + "|" + (cross ? "1" : "0") + "|rotar0") | 0x80000000u;
 }
 
+// (rev-22) Tarjetas NVIDIA que seguro que no tienen DLSS frame generation: RTX 20 y 30, TITAN, y las profesionales Turing y
+// Ampere. Con la duda (nombre desconocido o vacio), false.
+bool SinDlssFrameGen(const std::string& gpu) {
+	std::string up = gpu;
+	for (auto& c: up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	if (up.find("TITAN") != std::string::npos || up.find("GTX") != std::string::npos || up.find("QUADRO") != std::string::npos) return true;
+	if (up.find(" ADA") != std::string::npos || up.find("BLACKWELL") != std::string::npos) return false; // (RTX 2000 / 3500 Ada)
+	const auto at = up.find("RTX ");
+	if (at == std::string::npos) return false;
+	const std::string model = up.substr(at + 4);
+	if (model.size() >= 2 && model[0] == 'A' && std::isdigit(static_cast<unsigned char>(model[1]))) return true; // (RTX A4000)
+	const int number = std::atoi(model.c_str());
+	return number >= 2000 && number < 4000;
+}
+
 LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const PcInfo& pc) {
 	Settings retired = s_in;
 	RetireOldRt(&retired); // (rtq2) a preset applied in this session may have set an old RT option
@@ -1960,6 +1975,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// Every upscaler's runtime ready at start (xess-sr.cpp, fsr3-fg.cpp, fsr4-sr.cpp), Streamline on NVIDIA.
 		env.Set("KYTY_UPSCALERS_LIVE", "1");
 		if (pc.nvidia) env.Set("KYTY_UPSCALER_DLSS_LIVE", "1");
+		// (rev-22) Sin DLSS-G en la tarjeta (RTX 20 / 30): sus plugins no se cargan al arrancar para el menu (frame-gen.cpp).
+		if (pc.nvidia && SinDlssFrameGen(pc.gpu)) env.Set("KYTY_FG_DLSSG_NO", "1");
 	}
 	// (ds-pc-port12, Launcher-souls.ps1 of ds-pacefix-1029) The output resolution and the height the upscalers work from.
 	if (demons) {

@@ -52,6 +52,8 @@ mutante "no espera a la ventana" fg-vivo.h 's/if \(!ops\.VentanaLista\(\)\) retu
 mutante "resolucion a medias si falla" tamano-vivo.h 's/hay\.salida == 0 \|\| Poner\(ops, hay\)/true/'
 mutante "un alias nuevo por cambio" tamano-vivo.h 's/\t\tm_alias\.push_back\(a\);\n\t\treturn ops\.Escribir\(tamano, m_alias\.back\(\)\.dos\);/\t\treturn ops.Escribir(tamano, a.dos);/'
 mutante "pierde el fallo" tamano-vivo.h 's/m_fallos\.fetch_add\(1, std::memory_order_release\);//'
+mutante "la GPU por detras cuenta como en uso" tamano-vivo.h 's/ultimo_uso > cambio \+ Gracia/ultimo_uso > cambio/'
+mutante "en uso solo si es muy reciente" tamano-vivo.h 's/Gracia = 8/Gracia = 80/'
 mutante "Publicar no avisa" ajuste-vivo.h 's/if \(distintos != 0\) detalle::g_gen\.fetch_add\(1, std::memory_order_acq_rel\);//'
 mutante "Publicar avisa sin cambios" ajuste-vivo.h 's/if \(distintos != 0\) detalle/if (true) detalle/'
 mutante "la generacion se lee despues del valor" ajuste-vivo.h 's/const uint64_t gen = Generacion\(\);\n\tif \(cache\.gen\.load\(std::memory_order_acquire\) == gen\) return cache\.valor\.load\(std::memory_order_relaxed\);\n\tconst T         nuevo = f\(\);/if (cache.gen.load(std::memory_order_acquire) == Generacion()) return cache.valor.load(std::memory_order_relaxed);\n\tconst T nuevo = f();\n\tconst uint64_t gen = Generacion();/'

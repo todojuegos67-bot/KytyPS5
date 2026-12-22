@@ -1980,7 +1980,8 @@ void BypassCommandHooks(vk::Device device) {
 #include "dlssg-preset.inc" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 
 // (menu-22) KYTY_FG_PREPARAR=0: sin la preparacion del arranque (la FG no lanzada no se puede encender en vivo; lo demas del
-// menu si). Tampoco si el arranque anterior con ella no pudo crear el dispositivo de Vulkan (NotaDispositivoRechazado).
+// menu si). Tampoco si el arranque anterior con ella no pudo crear el dispositivo de Vulkan (MarcaRechazado).
+static int  Reintento();
 static bool PrepararPermitido() {
 #if defined(_WIN32) && (defined(KYTY_FRAMEGEN_STREAMLINE) || defined(KYTY_FRAMEGEN_FSR))
 	static const bool permitido = [] {
@@ -1988,7 +1989,7 @@ static bool PrepararPermitido() {
 		const char* v = std::getenv("KYTY_FG_PREPARAR");
 		return v == nullptr || v[0] != '0';
 	}();
-	return permitido;
+	return permitido && Reintento() < 2;
 #else
 	return false;
 #endif
@@ -1999,11 +2000,44 @@ static std::filesystem::path MarcaRechazado() {
 	GetModuleFileNameW(nullptr, exe, MAX_PATH);
 	return std::filesystem::path(exe).parent_path() / "fg-en-vivo-dlssg-no.txt";
 }
+// (rev-22) Puesta desde slInit con DLSS-G preparada hasta el primer swapchain (ArranqueListo). Si el proceso muere ahi dentro
+// (un driver, un overlay), el arranque siguiente la encuentra y no la prepara: el juego arranca siempre.
+static std::filesystem::path MarcaArrancando() {
+	auto path = MarcaRechazado();
+	path.replace_filename("fg-en-vivo-dlssg-arrancando.txt");
+	return path;
+}
+static void EscribirMarca(const std::filesystem::path& path, const char* why) {
+	if (std::FILE* file = _wfopen(path.c_str(), L"w"); file != nullptr) {
+		std::fprintf(file, "%s\nMientras este archivo exista, DLSS frame generation solo se activa desde el lanzador. Borralo para probar otra vez.\n", why);
+		std::fclose(file);
+	}
+}
 #endif
+// (rev-22) KYTY_FG_REINTENTO: la pone RelanzarSinPreparar al proceso que arranca en lugar de este. 1: sin DLSS-G (ni preparada ni
+// lanzada); 2: sin preparar nada. Se lee una vez y se quita (el lanzador que ese proceso abra despues no la hereda).
+static int Reintento() {
+	static const int nivel = [] {
+		const char* v = std::getenv("KYTY_FG_REINTENTO");
+		const int   n = v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0;
+#ifdef _WIN32
+		if (v != nullptr) _putenv_s("KYTY_FG_REINTENTO", ""); // (el entorno de Windows tambien)
+#endif
+		if (n != 0) {
+			std::printf("[ajuste] arranque repetido sin %s: el driver no creo el dispositivo de Vulkan con ello\n",
+			            n == 1 ? "DLSS frame generation" : "preparar la frame generation");
+			std::fflush(stdout);
+		}
+		return n;
+	}();
+	return nivel;
+}
 
 static void InitializeImpl() {
 	const char* value = std::getenv("KYTY_FRAMEGEN");
 	g_generate        = value != nullptr ? std::clamp(std::atoi(value), 0, 5) : 0;
+	if (const char* backend = std::getenv("KYTY_FRAMEGEN_BACKEND"); Reintento() != 0 && (backend == nullptr || std::strcmp(backend, "fsr") != 0))
+		g_generate = 0; // (rev-22: lanzada con DLSS-G y el dispositivo no se creo)
 	const char* upscaler = std::getenv("KYTY_UPSCALER");
 	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo) The upscaler chosen: KYTY_UPSCALER=dlss|xess|fsr|fsr4.
 	// KYTY_UPSCALER_DLSS_LIVE=1 (the port on NVIDIA): Streamline loaded with another upscaler too, so the game's menu can
@@ -2076,6 +2110,7 @@ static void InitializeImpl() {
 				if (!g_fsr_native && !g_fsr) g_generate = 0;
 				g_upscale    = false;
 				g_dlssg_pide = false;
+				ArranqueListo();
 			}
 		}
 	} off;
@@ -2159,12 +2194,21 @@ static void InitializeImpl() {
 	// slInit cargo.) Si un arranque asi no pudo crear el dispositivo, el siguiente no lo intenta (MarcaRechazado).
 	else if (PrepararPermitido() && g_upscale) {
 		std::error_code error;
-		if (std::filesystem::exists(MarcaRechazado(), error)) {
+		if (std::filesystem::exists(MarcaArrancando(), error)) { // (el arranque anterior murio con ella a medio preparar)
+			EscribirMarca(MarcaRechazado(), "El juego se cerro al arrancar con DLSS-G preparada para encenderla desde el menu.");
+			std::filesystem::remove(MarcaArrancando(), error);
+		}
+		if (const char* no = std::getenv("KYTY_FG_DLSSG_NO"); no != nullptr && no[0] == '1') { // (rev-22: BuildLaunch, por la tarjeta)
+			g_dlssg_por_que = "esta tarjeta no tiene DLSS frame generation (RTX 40 o posterior)";
+		} else if (Reintento() != 0) {
+			g_dlssg_por_que = "el driver rechazo arrancar con DLSS-G preparada; hay que reiniciar para activarla";
+		} else if (std::filesystem::exists(MarcaRechazado(), error)) {
 			g_dlssg_por_que = "el driver rechazo arrancar con DLSS-G preparada (fg-en-vivo-dlssg-no.txt); hay que reiniciar para activarla";
 			std::printf("[ajuste] DLSS-G en vivo no preparada: %s\n", g_dlssg_por_que.c_str());
 		} else {
 			features     = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
 			g_dlssg_pide = true;
+			EscribirMarca(MarcaArrancando(), "Arrancando con DLSS-G preparada para el menu.");
 		}
 	}
 	if (const char* list = std::getenv("KYTY_FRAMEGEN_FEATURES"); list != nullptr && g_generate > 0 && !g_fsr) {
@@ -2433,17 +2477,20 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 		LOGF("frame generation: DLSS-G is not supported on this device\n");
 		std::printf("Frame generation: DLSS-G is not supported on this device\n");
 		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "esta tarjeta no tiene DLSS frame generation (RTX 40 o posterior)";
+		if (!lanzada) (void)DlssgCargar(false); // (rev-22: Reflex y PCL, cargados con ella, tampoco se quedan)
 		return;
 	}
 	if (!DlssgFunciones()) {
+		if (!lanzada) (void)DlssgCargar(false);
 		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "a Streamline le faltan funciones de DLSS-G";
 		return;
 	}
-	g_dlssg_prep = AjusteVivo::Vivo() && g_api.set_feature_loaded != nullptr;
+	// (rev-22: si Streamline ya dijo que aqui no puede - HAGS apagado, driver viejo -, no se ofrece: el menu dice por que.)
+	g_dlssg_prep = AjusteVivo::Vivo() && g_api.set_feature_loaded != nullptr && (lanzada || g_dlssg_por_que.empty());
 	if (!lanzada) {
 		// (menu-22) Preparada, no encendida: sin ganchos en el swapchain ni en las presentaciones hasta que el menu la pida.
+		(void)DlssgCargar(false); // (siempre apagada: con ella cargada cada presentacion pasaria por DLSS-G)
 		if (g_dlssg_prep) {
-			(void)DlssgCargar(false);
 			std::printf("[ajuste] DLSS-G lista para encenderse desde el menu (apagada: sin swapchain propio ni memoria)\n");
 			std::fflush(stdout);
 		}
@@ -4518,19 +4565,39 @@ void WindowChanging(bool changing) {
 // ---------------------------------------------------------------------------------------------------------------------
 // (menu-22) La FG en vivo: las operaciones de FgVivo::Cambiador (fg-vivo.h) sobre estos motores. Hilo de presentacion.
 // ---------------------------------------------------------------------------------------------------------------------
-void NotaDispositivoRechazado() {
+void ArranqueListo() {
 #if defined(_WIN32) && defined(KYTY_FRAMEGEN_STREAMLINE)
-	if (!g_dlssg_pide) return;
-	if (std::FILE* file = _wfopen(MarcaRechazado().c_str(), L"w"); file != nullptr) {
-		std::fprintf(file, "El driver no creo el dispositivo de Vulkan con DLSS-G preparada para encenderla desde el menu.\n"
-		                   "Mientras este archivo exista, DLSS frame generation solo se activa desde el lanzador. Borralo para probar otra vez.\n");
-		std::fclose(file);
-	}
+	std::error_code error;
+	std::filesystem::remove(MarcaArrancando(), error);
 #endif
 }
 
-bool PreparadaSinLanzar() {
-	return g_dlssg_pide && g_generate == 0;
+void RelanzarSinPreparar() {
+#if defined(_WIN32)
+	const bool dlssg = DlssgPreparada();
+	if (!dlssg && !(g_fsr_prep && !g_fsr)) return; // (nada de esto: el fallo es otro)
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (g_dlssg_pide) EscribirMarca(MarcaRechazado(), "El driver no creo el dispositivo de Vulkan con DLSS-G preparada para encenderla desde el menu.");
+	ArranqueListo();
+#endif
+	std::printf("[ajuste] AVISO: el driver no creo el dispositivo de Vulkan con %s; el juego se vuelve a abrir solo, sin ella\n",
+	            g_dlssg_pide ? "DLSS frame generation preparada para el menu" : dlssg ? "DLSS frame generation" : "la frame generation de AMD preparada para el menu");
+	std::fflush(stdout);
+	// La misma linea de ordenes, sin el lanzador (que ya se uso), y con lo que no hay que pedir (cada vez menos: 1 y luego 2).
+	SetEnvironmentVariableA("KYTY_FG_REINTENTO", dlssg ? "1" : "2");
+	std::wstring command = GetCommandLineW();
+	if (PortLive::g_hooks != nullptr && command.find(L"--fg-relaunch") == std::wstring::npos) command += L" --fg-relaunch --sin-lanzador";
+	STARTUPINFOW        si {};
+	PROCESS_INFORMATION pi {};
+	si.cb = sizeof(si);
+	if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi) == 0) {
+		std::printf("[ajuste] no se pudo volver a abrir (error %lu)\n", GetLastError());
+		std::fflush(stdout);
+		return;
+	}
+	AllowSetForegroundWindow(pi.dwProcessId);
+	TerminateProcess(GetCurrentProcess(), 0); // (sin los ganchos de salida: ni abre el lanzador ni espera al driver)
+#endif
 }
 
 bool VivaDisponible(FgVivo::Motor motor, std::string* por_que) {
@@ -4588,7 +4655,12 @@ FgVivo::Modo ModoFgPedido() {
 	return modo;
 }
 
+// (rev-22) Entre AjusteParar y AjusteLista el motor viejo aun puede estar leyendo en la GPU las copias de profundidad y
+// movimiento de los fotogramas (DLSS-G las lee desde su cola): Kyty.Gpu no las suelta hasta que el swapchain viejo se fue.
+static std::atomic<bool> g_en_cambio {false};
+
 void AjusteParar(GraphicContext& graphics) {
+	g_en_cambio.store(true, std::memory_order_release);
 	// Desde aqui el hilo de render no recoge entradas ni el de flips cuenta con la FG (Enabled).
 	g_ready = false;
 	g_inputs_missing.store(0, std::memory_order_relaxed);
@@ -4692,6 +4764,7 @@ bool AjustePreparar(const FgVivo::Modo& modo) {
 }
 
 void AjusteLista() {
+	g_en_cambio.store(false, std::memory_order_release);
 	if (g_generate > 0) g_ready = true;
 }
 
@@ -4712,6 +4785,7 @@ bool AjusteMultiplicador(const FgVivo::Modo& modo) {
 
 void SoltarEntradas(GraphicContext& graphics, FrameInputs& inputs) {
 	if (inputs.depth.image == nullptr && inputs.motion.image == nullptr && inputs.ui.image == nullptr) return;
+	if (g_en_cambio.load(std::memory_order_acquire)) return; // (otra vuelta: el siguiente uso de este fotograma)
 	for (auto* view: {&inputs.depth_view, &inputs.motion_view, &inputs.ui_view}) {
 		if (*view != nullptr) graphics.device.destroyImageView(*view, nullptr);
 		*view = nullptr;

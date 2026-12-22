@@ -332,6 +332,11 @@ int Prueba(int argc, char** argv) {
 	const int series = argc > 1 ? std::atoi(argv[1]) : 2000;
 	g_azar.seed(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 22);
 	for (int i = 0; i < series; ++i) Serie(i % 2 == 0);
+	// (rev-22) Tarjetas en las que no se cargan los plugins de DLSS-G al arrancar.
+	for (const char* no: {"NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce RTX 3090 Ti", "NVIDIA GeForce RTX 3050 Laptop GPU", "NVIDIA TITAN RTX", "NVIDIA RTX A4000", "Quadro RTX 4000"})
+		EXIGE(Port::SinDlssFrameGen(no), "%s no tiene DLSS-G", no);
+	for (const char* si: {"NVIDIA GeForce RTX 4060", "NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 4090 Laptop GPU", "NVIDIA RTX 3500 Ada Generation Laptop GPU", "NVIDIA RTX 6000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell", ""})
+		EXIGE(!Port::SinDlssFrameGen(si), "%s puede tener DLSS-G", si);
 	std::fprintf(stderr, "Extremo a extremo: %d partidas de 40 tandas de cambios (%d avisos por fallos simulados): siempre como un arranque nuevo\n", series, g_avisos);
 	if (argc > 3) for (const auto& [k, v]: g_reinicio) { std::fprintf(stderr, "  reinicio: %s", k.c_str()); int n = 0; for (const auto& x: v) if (n++ < 3) std::fprintf(stderr, "  [%s]", x.c_str()); std::fprintf(stderr, "\n"); }
 	return 0;
