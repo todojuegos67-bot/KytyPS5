@@ -36,7 +36,7 @@ PRE = """#version 450
 #define atan2 atan
 #define saturate(x) clamp(x, 0.0, 1.0)
 #define FX_BRANCH
-uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk, sky2, fgp, dus;
+uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk, sky2, fgp, dus, emb;
 uniform sampler2D tNoise, tArt, tLow, tBloom, tFire, tCloud, tSky, tPlane, tFogA, tFogB;
 #define TEXN(uv) textureLod(tNoise, vec2((uv).x, 1.0 - (uv).y), 0.0)
 #define TEXA(uv, lod) textureLod(tArt, uv, lod)
@@ -120,12 +120,12 @@ def target(w, h, dtype="f1"):
 
 # The same numbers as FogFx::Levels in ds-fog-fx.inc: fog lines, slices, bloom levels, bloom lines, embers, every,
 # sparks per fire, flames, the fog's extras, the sky's lines and layers. And kFogDensity, FogFxFire::kFires.
-LEVELS = {1: (200, (1, 1, 1), 2, 180, (80, 44, 30, 4), 2, 5, 1, 0, 480, 1), 2: (256, (1, 1, 2), 3, 270, (180, 100, 60, 8), 2, 10, 2, 0, 640, 2), 3: (432, (2, 2, 4), 4, 360, (330, 180, 110, 14), 1, 16, 2, 1, 768, 3)}
-fog_cap, slices, bloom_n, bloom_cap, embers, every, sparks, flames, extra, sky_cap, sky_layers = LEVELS[LEVEL]
+LEVELS = {1: (200, (1, 1, 1), 2, 180, (80, 44, 30, 4), (60, 16), 2, 5, 1, 1, 480, 1), 2: (256, (1, 1, 2), 3, 270, (180, 100, 60, 8), (100, 30), 2, 10, 2, 1, 640, 2), 3: (540, (2, 3, 4), 4, 360, (330, 180, 110, 14), (140, 50), 1, 16, 2, 1, 768, 3)}
+fog_cap, slices, bloom_n, bloom_cap, embers, glow, every, sparks, flames, extra, sky_cap, sky_layers = LEVELS[LEVEL]
 FOG_DENSITY = 1.0
 SRC = open(inc, encoding="utf-8").read()
 FLAME = [float(re.search(n + r" = ([0-9.]+)f", SRC).group(1)) for n in ("kFlameTall",)]
-if "--medir" in FLAGS: FOG_DENSITY, embers, sparks = 0.0, (0, 0, 0, 0), 0 # (only the flames: to measure them against the painting)
+if "--medir" in FLAGS: FOG_DENSITY, embers, glow, sparks = 0.0, (0, 0, 0, 0), (0, 0), 0 # (only the flames: to measure them against the painting)
 _n = r"(-?[0-9.]+)f"
 FIRES = [tuple(float(v) for v in m) for m in re.findall(r"\{" + ", ".join([_n] * 6) + r"\}", open(os.path.join(os.path.dirname(os.path.abspath(inc)), "ds-fog-fx-fuego.inc"), encoding="utf-8").read())]
 assert len(FIRES) == 4
@@ -134,11 +134,9 @@ bh = min(max(H // 4, 1), bloom_cap); bw = max(1, round(W * bh / H))
 
 noise_t, noise_f = target(256, 256)
 noise_t.repeat_x = noise_t.repeat_y = True
-FOG = []
-for _ in range(2):
-    ts = [ctx.texture((fw, fh), 4) for _ in range(3)]
-    for t_ in ts: t_.filter = (moderngl.LINEAR, moderngl.LINEAR); t_.repeat_x = t_.repeat_y = False
-    FOG.append((ts, ctx.framebuffer(ts)))
+_ts = [ctx.texture((fw, fh), 4) for _ in range(3)] # (the fog up to the knight, up to the giant, beyond)
+for t_ in _ts: t_.filter = (moderngl.LINEAR, moderngl.LINEAR); t_.repeat_x = t_.repeat_y = False
+FOG = (_ts, ctx.framebuffer(_ts))
 def planes():
     src = open(os.path.join(os.path.dirname(os.path.abspath(inc)), "ds-fog-fx-planos-datos.inc")).read()
     import io
@@ -148,7 +146,6 @@ def planes():
     t.build_mipmaps(); t.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR); t.repeat_x = t.repeat_y = False
     return t
 plane_t = planes()
-KEEP = KEPT_N = 0; KEPT = None # (which of the two fogs is the last one; the time it was drawn for)
 skh = min(H, sky_cap); skw = max(1, round(W * skh / H))
 sky_t, sky_f = target(skw, skh)
 bl = []
@@ -191,7 +188,7 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
             "cld": (1.0, float(sky_layers), lit[1], lit[2]) if SKY and INTENSITY > 0 else (0.0, 0.0, 0.0, 0.0),
             "sky2": (lit[3], 1.0 + 0.05 * noise1(T * 0.11 + 9.0) + 0.10 * lit[1] if SKY else 1.0, 0.0, 0.0),
             "fxp": (float(flames) if fires else 0.0, FOG_DENSITY, 1.0 if flames >= 2 else 0.0, 1.0 if fires and flames >= 2 else 0.0),
-            "fgp": slices + (EMA,), "dus": tuple(float(v) for v in embers),
+            "fgp": slices + (0.0,), "emb": (float(sum(glow)), float(glow[0]), 0.0, 0.0), "dus": tuple(float(v) for v in embers),
             "spk": (0.0 if NODUST else float(sum(embers)), float(sparks) if fires else 0.0, float(extra), gust)}
     for k, v in vals.items():
         if k in p: p[k].value = v
@@ -206,14 +203,8 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
     vao[name].render(moderngl.TRIANGLES, vertices=count)
     if TIMES is not None: ctx.finish(); TIMES.setdefault(name, []).append(time.process_time() - t0)
 
-EMA = 1.0
 def fog_pass():
-    global KEEP, KEPT, KEPT_N, EMA
-    fresh = KEPT is None or T <= KEPT or T - KEPT > 0.5
-    KEPT_N = 0 if fresh else KEPT_N + 1 # (the first ones: a plain average, so that the very first weighs no more than the rest)
-    EMA = 1.0 if fresh else max(1.0 - math.exp(-(T - KEPT) * 4.5), 1.0 / (KEPT_N + 1))
-    old, KEEP, KEPT = FOG[KEEP][0], 1 - KEEP, T
-    run("fog", FOG[KEEP][1], fw, fh, [("tNoise", noise_t), ("tPlane", plane_t), ("tFogA", old[0]), ("tFogB", old[1]), ("tLow", old[2])] + FT)
+    run("fog", FOG[1], fw, fh, [("tNoise", noise_t), ("tPlane", plane_t)] + FT)
 
 def lod_for(w):
     return max(0.0, math.log2(AW / max(1.0, iw * w / W)))
@@ -239,9 +230,9 @@ def frame(low=True):
     if low:
         fog_pass()
         w0, h0, t0, f0 = bl[0]
-        run("bright", f0, w0, h0, [("tNoise", noise_t), ("tArt", art), ("tLow", FOG[KEEP][0][2])] + FT, lod=lod_for(w0))
-        NODUST = True # (only the sparks shine)
-        run("ember", f0, w0, h0, blend=True, srcp=(0, 0, max(1.0, 0.5 * H / h0), 0.35), count=6 * 4 * sparks)
+        run("bright", f0, w0, h0, [("tNoise", noise_t), ("tArt", art), ("tLow", FOG[0][2])] + FT, lod=lod_for(w0))
+        NODUST = True # (only the sparks and the embers shine)
+        run("ember", f0, w0, h0, blend=True, srcp=(0, 0, max(1.0, 0.5 * H / h0), 0.35), count=6 * (4 * sparks + sum(glow)))
         NODUST = False
         for i in range(1, bloom_n):
             w, h, t, f = bl[i]
@@ -254,8 +245,8 @@ def frame(low=True):
     orig.use(0); bp["t"].value = 0; bp["r"].value = (0, iy, iw, H)
     bvao.render(moderngl.TRIANGLES, vertices=3)
     if LEVEL > 0 and "--solo-arte" not in FLAGS:
-        run("comp", final_f, W, H, [("tNoise", noise_t), ("tArt", art), ("tLow", FOG[KEEP][0][2]), ("tFogA", FOG[KEEP][0][0]), ("tFogB", FOG[KEEP][0][1]), ("tPlane", plane_t), ("tBloom", bl[0][2])] + FT, blend=True, lod=lod_for(W), srcp=(1.0 / fw, 1.0 / fh, 0, 0))
-        run("ember", final_f, W, H, [("tPlane", plane_t)], blend=True, srcp=(0, 0, 1.0, 1.0), count=6 * (sum(embers) + 4 * sparks))
+        run("comp", final_f, W, H, [("tNoise", noise_t), ("tArt", art), ("tLow", FOG[0][2]), ("tFogA", FOG[0][0]), ("tFogB", FOG[0][1]), ("tPlane", plane_t), ("tBloom", bl[0][2])] + FT, blend=True, lod=lod_for(W), srcp=(1.0 / fw, 1.0 / fh, 0, 0))
+        run("ember", final_f, W, H, [("tPlane", plane_t)], blend=True, srcp=(0, 0, 1.0, 1.0), count=6 * (sum(embers) + 4 * sparks + sum(glow)))
     return np.frombuffer(final_f.read(components=3), dtype=np.uint8).reshape(H, W, 3)[::-1]
 
 def crop(img):
@@ -271,7 +262,7 @@ if ms:
     # The sky's motion as it is seen (the final picture, no fog, bloom, sparks or fires): Farneback flow between frames dt apart.
     import cv2
     t0s, dts, ns = (float(v) for v in ms[0].split("=", 1)[1].split(","))
-    FOG_DENSITY, embers, sparks, NOBLOOM = 0.0, 0, 0, True
+    FOG_DENSITY, embers, glow, sparks, NOBLOOM = 0.0, (0, 0, 0, 0), (0, 0), 0, True
     M = np.array(Image.open(ms[0] and os.environ["MATTE"]).convert("L").resize((W, H), Image.BILINEAR)) if MATTE is None else np.array(Image.fromarray(MATTE).resize((W, H), Image.BILINEAR))
     inside = cv2.erode((M > 250).astype(np.uint8), np.ones((9, 9))) > 0
     meds, p95, mov, outd, chg = [], [], [], 0, []
@@ -302,7 +293,6 @@ if seq:
     t0s, dts, ns, odir = seq[0].split("=", 1)[1].split(",")
     raw = open(odir, "wb") if odir.endswith(".rgb") else None # (one file of raw frames: for tools/lanzador-ui, ffmpeg)
     if not raw: os.makedirs(odir, exist_ok=True)
-    for k in range(24, 0, -1): T = float(t0s) - k / 60.0; FRAME = -k; fog_pass() # (the fog is an average of the frames before)
     for k in range(int(ns)):
         T = float(t0s) + k * float(dts)
         FRAME = k // every
@@ -310,17 +300,13 @@ if seq:
         raw.write(im.tobytes()) if raw else im.save(os.path.join(odir, "f%04d.png" % k))
     print("ok", odir, ns, "frames", "fog %dx%d" % (fw, fh), "bloom %dx%d x%d" % (bw, bh, bloom_n))
     sys.exit(0)
-T_end = T
-for k in range(28, 0, -1): # (the frames before: the fog is an average of them)
-    T = T_end - k / 60.0; FRAME = int(round(T * 60.0))
-    if SKY or True: fog_pass()
-T = T_end; FRAME = int(round(T * 60.0))
+FRAME = int(round(T * 60.0))
 crop(frame()).save(out)
 if "--debug" in FLAGS:
     for nm, (t, w, h) in {"noise": (noise_f, 256, 256)}.items():
         d = np.frombuffer(t.read(components=4), dtype=np.uint8).reshape(h, w, 4)[::-1]
         Image.fromarray(d[:, :, :3]).save(out + "." + nm + ".png"); Image.fromarray(d[:, :, 3]).save(out + "." + nm + "-a.png")
-    for nm, t in zip("ABC", FOG[KEEP][0]):
+    for nm, t in zip("ABC", FOG[0]):
         d = np.frombuffer(t.read(), dtype=np.uint8).reshape(fh, fw, 4)[::-1].astype(np.float32) / 255
         Image.fromarray((np.clip(d[:, :, :3], 0, 1) * 255).astype(np.uint8)).save(out + ".fog%s.png" % nm)
     w, h, t, f = bl[0]
