@@ -58,6 +58,7 @@ public:
 		m_tramo = 0;
 		m_antes = 0;
 		m_dobles = 0;
+		m_presentes = 0;
 	}
 	// La muestra siguiente: su tramo y el desplazamiento dentro. False: no quedan.
 	bool Siguiente(size_t* tramo, uint64_t* dentro) {
@@ -71,15 +72,19 @@ public:
 		return true;
 	}
 	void Nota(bool doble) { m_dobles += doble ? 1 : 0; }
+	void NotaPresente(bool presente) { m_presentes += presente ? 1 : 0; } // (ram-23) en RAM por alguna de las dos vistas
 	[[nodiscard]] uint64_t Dobles() const {
 		return m_n == 0 ? 0 : static_cast<uint64_t>(static_cast<double>(m_total) * static_cast<double>(m_dobles) / static_cast<double>(m_n));
+	}
+	[[nodiscard]] uint64_t Presentes() const {
+		return m_n == 0 ? 0 : static_cast<uint64_t>(static_cast<double>(m_total) * static_cast<double>(m_presentes) / static_cast<double>(m_n));
 	}
 	[[nodiscard]] uint64_t     Total() const { return m_total; }
 	[[nodiscard]] const Tramo& De(size_t i) const { return m_tramos[i]; }
 
 private:
 	std::vector<Tramo> m_tramos;
-	uint64_t           m_total = 0, m_n = 0, m_azar = 0, m_i = 0, m_antes = 0, m_dobles = 0;
+	uint64_t           m_total = 0, m_n = 0, m_azar = 0, m_i = 0, m_antes = 0, m_dobles = 0, m_presentes = 0;
 	size_t             m_tramo = 0;
 };
 
@@ -89,6 +94,15 @@ inline size_t LoteSiguiente(size_t lote, uint64_t us, size_t maximo) {
 	if (us > LoteLentoUs) return std::max<size_t>(1, lote / 2);
 	if (us < LoteRapidoUs) return std::min(maximo, lote * 2);
 	return lote;
+}
+
+// (ram-23) Lo que la ultima vuelta vio: la memoria mapeada por el juego (bytes) y la que esta en RAM. Para [ram-minuto].
+struct Ultima {
+	std::atomic<uint64_t> mapeado {0}, en_ram {0}, doble {0};
+};
+inline Ultima& LaUltima() {
+	static Ultima* const u = new Ultima();
+	return *u;
 }
 
 } // namespace RamVistas
@@ -166,12 +180,18 @@ inline void Hilo() {
 			lento_us             = std::max(lento_us, us);
 			lentos += us > 200 ? 1 : 0;
 			lotes++;
-			for (size_t i = 0; ok && i < pares; i++)
-				vuelta.Nota(paginas[i * 2].VirtualAttributes.Valid != 0 && paginas[i * 2 + 1].VirtualAttributes.Valid != 0);
+			for (size_t i = 0; ok && i < pares; i++) {
+				const bool una = paginas[i * 2].VirtualAttributes.Valid != 0, otra = paginas[i * 2 + 1].VirtualAttributes.Valid != 0;
+				vuelta.Nota(una && otra);
+				vuelta.NotaPresente(una || otra);
+			}
 			lote = LoteSiguiente(lote, us, MaxPares);
 			std::this_thread::sleep_for(std::chrono::milliseconds(us > LoteLentoUs ? 100 : 20));
 		}
 		LocalPlatform::NoteRamContadaDoble(vuelta.Dobles());
+		LaUltima().mapeado.store(vuelta.Total(), std::memory_order_relaxed);
+		LaUltima().doble.store(vuelta.Dobles(), std::memory_order_relaxed);
+		LaUltima().en_ram.store(vuelta.Presentes(), std::memory_order_release);
 		// (La primera y luego cada ~minuto.)
 		if (vueltas++ % 6 == 0) {
 			std::printf("[ram-vistas] contada dos veces por Windows (las dos vistas) %llu MiB de %llu mapeados por el juego | lote mas lento "

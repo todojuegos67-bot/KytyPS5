@@ -8,6 +8,7 @@
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
 #include "local/local-platform.h"
+#include "local/bloques-libres.h" // (ram-23)
 #include "local/live-switch.h"
 #include "local/slow-log.h"
 #include "local/textura-final.h" // (textura-final)
@@ -40,6 +41,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace Loader::DemonsSoulsPageFree {
@@ -312,7 +314,7 @@ bool WalkFreeLocked(std::vector<FreeRun>& runs, WalkTotals& totals, bool checked
 // the guest view where it is all writable, else through the backing view (zeros in every view either way). A page leaves
 // RAM when no view keeps it: true when the guest view still holds some (the page manager watches them, read-only or no
 // access), for TrimGuest after the lock.
-bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given) {
+bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given, bool fast_only) {
 	thread_local std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
 	pieces.clear();
 	if (!Libs::LibKernel::Memory::TryGetBackingPieces(address, size, pieces) || pieces.empty()) return false;
@@ -330,7 +332,7 @@ bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given) {
 		return false;
 	}
 	// (ram-libres) Modo suave: una vista del juego que rechaza el descarte (alguien empezo a vigilarla) se deja como esta.
-	if (g_gentle) return false;
+	if (g_gentle || fast_only) return false; // (ram-23: antes de los 28 s, tampoco)
 	// A guest view not all writable (the page manager watches it, read-only or no access) refuses the discard: the
 	// backing view's, and the guest view's pages trimmed after the lock (TrimGuest).
 	for (const auto& [pointer, length]: pieces)
@@ -366,7 +368,7 @@ uint64_t ProbeWorkingSetNs() {
 // in each from 40 s after its load) had 1 and 9 frames over 50 ms in all without it, 17-25 with it (Valley 7-13), 7-8
 // with the giving back off; 3.1-5.5 GB given back, the emulator's swap 2.7-3.0 GB at the end instead of 5.2-5.35 and
 // 1.0-1.2 GB available instead of 0.3-0.55.
-bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given) {
+bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given, bool /*fast_only*/) {
 	thread_local std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
 	pieces.clear();
 	if (Libs::LibKernel::Memory::GuestRangeWatched(address, size) ||
@@ -385,6 +387,70 @@ uint64_t ProbeWorkingSetNs() {
 }
 #endif
 
+// (ram-23) La RAM que le queda al PC (el simulado con KYTY_SIMULATE_RAM_MB: su cuenta, no la de este PC). 0: no se sabe.
+uint64_t RamLeft() {
+	if (const uint64_t visible = LocalPlatform::SimRamVisible(); visible != 0) {
+		const uint64_t used = LocalPlatform::SimRamUsed();
+		if (used != 0) return std::max<uint64_t>(visible - std::min(visible, used), 1);
+	}
+	return LocalPlatform::AvailablePhysicalMemory();
+}
+
+#if defined(_WIN32)
+// (ram-23) Cuanto de los bloques libres sigue en RAM: una pagina de cada MiB (la primera de cada bloque, siempre), por la vista
+// del juego y por la del emulador, en lotes de 32 direcciones con siesta. Sin cerrojos del juego: un bloque que coja mientras solo
+// falsea la muestra. Los ya devueltos que han vuelto a la RAM se devuelven otra vez (Cuaderno::Repasa).
+struct Resident {
+	uint64_t bytes = 0, pending = 0, slowest_us = 0;
+	uint32_t again = 0;
+};
+Resident MeasureFree(const std::vector<FreeRun>& runs, BloquesLibres::Cuaderno& book) {
+	constexpr uint64_t Step = uint64_t {1} << 20u, MaxSamples = 8192;
+	constexpr size_t   Pairs = 16;
+	Resident           out;
+	std::vector<uint32_t> hits(runs.size(), 0), looked(runs.size(), 0);
+	PSAPI_WORKING_SET_EX_INFORMATION pages[Pairs * 2];
+	uint32_t                         owner[Pairs];
+	uint64_t                         weight[Pairs];
+	size_t                           n = 0;
+	uint64_t                         samples = 0;
+	const auto                       flush = [&] {
+		if (n == 0) return;
+		const int64_t begin = NowNs();
+		const bool    ok = K32QueryWorkingSetEx(GetCurrentProcess(), pages, static_cast<DWORD>(n * 2 * sizeof(pages[0]))) != 0;
+		out.slowest_us   = std::max(out.slowest_us, static_cast<uint64_t>(NowNs() - begin) / 1000u);
+		for (size_t i = 0; ok && i < n; ++i) {
+			looked[owner[i]]++;
+			if (pages[i * 2].VirtualAttributes.Valid == 0 && pages[i * 2 + 1].VirtualAttributes.Valid == 0) continue;
+			hits[owner[i]]++;
+			out.bytes += weight[i];
+		}
+		n = 0;
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	};
+	for (size_t r = 0; r < runs.size() && samples < MaxSamples; ++r) {
+		for (uint64_t at = 0; at < runs[r].size && samples < MaxSamples; at += Step, ++samples) {
+			const auto address           = runs[r].address + at;
+			const auto backing           = Libs::LibKernel::Memory::TryGetBackingPointer(address, 1);
+			pages[n * 2]                 = {};
+			pages[n * 2 + 1]             = {};
+			pages[n * 2].VirtualAddress  = reinterpret_cast<PVOID>(address);
+			pages[n * 2 + 1].VirtualAddress =
+			    backing != nullptr ? const_cast<PVOID>(static_cast<const void*>(backing)) : reinterpret_cast<PVOID>(address);
+			owner[n]  = static_cast<uint32_t>(r);
+			weight[n] = std::min(Step, runs[r].size - at);
+			if (++n == Pairs) flush();
+		}
+	}
+	flush();
+	for (size_t r = 0; r < runs.size(); ++r) {
+		if (!book.De(r).dado) out.pending += runs[r].size - std::min(runs[r].size, book.De(r).hecho);
+		else if (book.Repasa(r, hits[r], looked[r])) out.again++;
+	}
+	return out;
+}
+#endif
+
 void WalkerThread() {
 	LocalPlatform::SetThreadName("Kyty.EngineFree");
 	const bool give_back = GetMode() == Mode::GiveBack;
@@ -393,7 +459,8 @@ void WalkerThread() {
 	// 4-23 ms a 256 KiB chunk while a world streams in), 128 MiB a walk, and only blocks free on FreeWalks + 1 walks in a
 	// row (~30 s): blocks free for less were often the engine's again soon after (issue #5: 13.5 GB given back in a
 	// session where at most 2-4 GB were free at once, each page given back and faulted in again several times).
-	constexpr uint64_t Chunk = uint64_t {64} << 10u, PassBudget = uint64_t {128} << 20u, FreeWalks = 14;
+	constexpr uint64_t Chunk = uint64_t {64} << 10u, PassBudget = uint64_t {128} << 20u;
+	static_assert(BloquesLibres::EdadNormal == 14); // (FreeWalks)
 	// A pass's discards hold the allocator's lock LockBudgetNs at most in all (2.5% of the time), a chunk at a time. Before
 	// it, the working set lock is timed (ProbeWorkingSetNs); a chunk that held the lock SlowChunkNs or more ends it. A pass
 	// whose probe took SlowProbeNs or more or whose chunks held the lock SlowAverageNs or more on average is a slow one:
@@ -407,17 +474,16 @@ void WalkerThread() {
 	constexpr uint64_t PauseWalks = 15, MaxPauseWalks = 60;
 	[[maybe_unused]] uint64_t pause = PauseWalks, resume_walk = 0, slow_passes = 0;
 	uint64_t                  paused = 0, slowest_ns = 0, prepare_ns = 0, prepare_max_ns = 0; // (since the last report)
-	// (address, size) of a free block -> the walk that first found it free, and whether its pages were given back.
-	struct Seen {
-		uint64_t first = 0;
-		bool     given = false;
-		uint64_t again = 0; // (ram-libres, modo suave) vigilado en la pasada `again - GentleRecheck`: no se mira hasta `again`
-	};
+	// (ram-23, local/bloques-libres.h) Lo que se sabe de cada bloque libre: desde que pasada, hasta donde esta devuelto.
+	BloquesLibres::Cuaderno             book(BloquesLibres::Interruptor("KYTY_ENGINE_FREE_SIGUE"),
+	                                         !g_gentle && BloquesLibres::Interruptor("KYTY_ENGINE_FREE_PRESION"));
+	std::vector<BloquesLibres::Bloque>  blocks;
+	bool                                tight = false;
+	uint32_t                            slow_told = 0;
 	// (ram-libres) Un bloque libre que las caches vigilan se vuelve a mirar cada 15 pasadas (30 s), no en cada una: mirar
 	// es recorrer sus paginas con el cerrojo de cada region de 4 MiB del gestor de paginas (PageManager::WatchedSpan), que
 	// es el del hilo de render.
 	constexpr uint64_t GentleRecheck = 15;
-	std::map<std::pair<uint64_t, uint64_t>, Seen> seen, now_seen;
 	std::vector<FreeRun>                          runs;
 	uint64_t                                      walk = 0, given_total = 0, given_report = 0, hold_ns = 0, hold_max_ns = 0;
 	// (modo suave) bytes de bloques libres vigilados: los mirados en la ultima pasada y los aplazados hasta su `again`.
@@ -451,23 +517,15 @@ void WalkerThread() {
 			std::fflush(stdout);
 			return;
 		}
-		// Free on the walk before too: candidates (biggest first), up to PassBudget a walk.
-		now_seen.clear();
+		// Free for ~28 s (or ~10 s, short of RAM: BloquesLibres): candidates (biggest first), up to PassBudget a walk.
+		blocks.clear();
+		for (const auto& run: runs) blocks.push_back({run.address, run.size});
+		tight = give_back && !g_gentle && BloquesLibres::Aprieta(tight, RamLeft());
+		book.Pasada(blocks, tight, walk);
 		gentle_waiting = 0;
-		std::vector<std::pair<FreeRun, Seen*>> candidates;
-		for (const auto& run: runs) {
-			const auto key   = std::make_pair(run.address, run.size);
-			const auto found = seen.find(key);
-			auto&      entry = now_seen[key];
-			entry            = found != seen.end() ? found->second : Seen {walk, false};
-		}
-		for (const auto& run: runs) {
-			auto& entry = now_seen[std::make_pair(run.address, run.size)];
-			if (give_back && entry.first + FreeWalks <= walk && !entry.given && entry.again <= walk) candidates.emplace_back(run, &entry);
-			if (give_back && !entry.given && entry.again > walk) gentle_waiting += run.size; // (modo suave: vigilado, aplazado)
-		}
-		std::sort(candidates.begin(), candidates.end(),
-		          [](const auto& a, const auto& b) { return a.first.size > b.first.size; });
+		for (size_t i = 0; give_back && i < runs.size(); ++i)
+			if (!book.De(i).dado && book.De(i).otra > book.Numero()) gentle_waiting += runs[i].size; // (modo suave: vigilado, aplazado)
+		const auto candidates = give_back ? book.Candidatos() : std::vector<size_t> {};
 		uint64_t budget = PassBudget;
 		gentle_skipped  = 0;
 #if defined(_WIN32) || defined(__linux__)
@@ -480,7 +538,11 @@ void WalkerThread() {
 			slowest_ns       = std::max(slowest_ns, probe);
 			slow             = probe >= SlowProbeNs;
 		}
-		for (auto& [run, entry]: candidates) {
+		for (const size_t which: candidates) {
+			const FreeRun& run   = runs[which];
+			auto&          entry = book.De(which);
+			const uint64_t from  = book.Desde(which); // (ram-23: where the last pass left it)
+			const bool     early = book.Pronto(entry);
 			if (walk < resume_walk || slow || ended || budget == 0 || pass_hold_ns >= LockBudgetNs ||
 			    g_stop.load(std::memory_order_relaxed))
 				break;
@@ -498,19 +560,26 @@ void WalkerThread() {
 			if (g_gentle) {
 				if (Libs::LibKernel::Memory::GuestRangeWatched(run.address, run.size)) {
 					gentle_skipped += run.size;
-					entry->again = walk + GentleRecheck;
+					entry.otra = book.Numero() + GentleRecheck;
+					continue;
+				}
+			} else if (early) {
+				// (ram-23) Antes de los 28 s, solo lo que ninguna cache vigila: el resto, a los 28 s y como siempre.
+				if (Libs::LibKernel::Memory::GuestRangeWatched(run.address, run.size)) {
+					entry.otra = entry.primera + BloquesLibres::EdadNormal;
 					continue;
 				}
 			} else {
 				const int64_t prepared = NowNs();
-				(void)Libs::LibKernel::Memory::TryPrepareHostOverwrite(run.address, run.size);
+				(void)Libs::LibKernel::Memory::TryPrepareHostOverwrite(run.address + from, run.size - from);
 				const auto prepare_took = static_cast<uint64_t>(NowNs() - prepared);
 				prepare_ns += prepare_took;
 				prepare_max_ns = std::max(prepare_max_ns, prepare_took);
 			}
 #endif
-			bool whole = true;
-			for (uint64_t at = 0; at < run.size; at += Chunk) {
+			bool     whole = true;
+			uint64_t block_ns = 0, block_chunks = 0;
+			for (uint64_t at = from; at < run.size; at += Chunk) {
 				if (budget == 0 || pass_hold_ns >= LockBudgetNs) {
 					whole = false;
 					break;
@@ -536,7 +605,7 @@ void WalkerThread() {
 				                  Load(run.descriptor + NodeAt) == run.descriptor;
 				uint64_t   given = 0;
 				const auto bytes = std::min(Chunk, run.size - at);
-				const bool trim  = free && DiscardLocked(run.address + at, bytes, &given);
+				const bool trim  = free && DiscardLocked(run.address + at, bytes, &given, early);
 				UnlockAllocator();
 				const auto took = static_cast<uint64_t>(NowNs() - held);
 				hold_ns += took;
@@ -551,10 +620,15 @@ void WalkerThread() {
 				if (trim) TrimGuest(run.address + at, bytes);
 				given_total += given;
 				given_report += given;
+				block_ns += took;
+				block_chunks++;
+				// (Uno que ninguna vista solto cuenta como hecho, igual que antes; en modo suave o antes de los 28 s, no.)
+				if (free && (given != 0 || !(g_gentle || early))) book.Trozo(which, at + bytes);
 				// (ram-libres) Modo suave: un trozo que no se pudo soltar (vigilado desde la comprobacion) deja el bloque para
 				// la pasada siguiente.
-				if (g_gentle && given == 0) {
+				if ((g_gentle || early) && given == 0) {
 					whole = false;
+					if (early) entry.otra = entry.primera + BloquesLibres::EdadNormal; // (ram-23)
 					break;
 				}
 				budget -= std::min(budget, bytes);
@@ -565,7 +639,25 @@ void WalkerThread() {
 				}
 				std::this_thread::yield();
 			}
-			if (whole) entry->given = true;
+			book.Fin(which, block_ns, block_chunks);
+			if (whole) entry.dado = true;
+#if defined(_WIN32)
+			// (ram-23) De los primeros bloques lentos, por que rechaza la vista del juego el descarte: su proteccion y si alguien los
+			// vigila.
+			if (entry.lento && slow_told < 6) {
+				slow_told++;
+				MEMORY_BASIC_INFORMATION info {};
+				(void)VirtualQuery(reinterpret_cast<const void*>(run.address + from), &info, sizeof(info));
+				std::printf("[ram-libres] bloque lento 0x%llx de %.1f MiB: %llu us por trozo, por %.1f MiB; vista del juego: estado 0x%lx "
+				            "proteccion 0x%lx region %llu KiB, vigilado %d\n",
+				            static_cast<unsigned long long>(run.address), static_cast<double>(run.size) / 1048576.0,
+				            static_cast<unsigned long long>(block_ns / std::max<uint64_t>(block_chunks, 1) / 1000u),
+				            static_cast<double>(entry.hecho) / 1048576.0, static_cast<unsigned long>(info.State),
+				            static_cast<unsigned long>(info.Protect), static_cast<unsigned long long>(info.RegionSize >> 10u),
+				            Libs::LibKernel::Memory::GuestRangeWatched(run.address, run.size) ? 1 : 0);
+				std::fflush(stdout);
+			}
+#endif
 		}
 		// (KYTY_SLOW_LOG_MS: each pass that gave pages back, at its wall-clock time, to place it among the SLOW Frame lines.)
 		if (SlowLog::Threshold() > 0.0 && chunks != 0) {
@@ -589,7 +681,6 @@ void WalkerThread() {
 			pause       = PauseWalks;
 		}
 #endif
-		seen.swap(now_seen);
 		if (const int64_t now = NowNs(); now >= report_at) {
 			uint64_t free_bytes = 0;
 			for (const auto& run: runs)
@@ -617,6 +708,17 @@ void WalkerThread() {
 			            static_cast<double>(totals.used_mapped[1]) / 1048576.0, static_cast<double>(totals.used_size[0]) / 1048576.0,
 			            static_cast<unsigned long long>(totals.used_blocks[0]), static_cast<double>(totals.used_mapped[0]) / 1048576.0,
 			            static_cast<double>((totals.pages[0] + totals.pages[1]) << 16u) / 1048576.0);
+#if defined(_WIN32)
+			// (ram-23) Lo que de verdad importa de esos bloques: cuanto sigue en RAM.
+			const auto resident = MeasureFree(runs, book);
+			std::printf("[ram-libres] bloques libres del juego: %.0f MiB, EN RAM %.0f; sin devolver aun %.0f; devueltos otra vez %u | con poca "
+			            "RAM%s: devueltos antes de los 28 s %.0f MiB, de ellos vueltos a coger %.0f%s | lote mas lento %llu us "
+			            "(KYTY_ENGINE_FREE_SIGUE=0, KYTY_ENGINE_FREE_PRESION=0: como antes)\n",
+			            static_cast<double>(free_bytes) / 1048576.0, static_cast<double>(resident.bytes) / 1048576.0,
+			            static_cast<double>(resident.pending) / 1048576.0, resident.again, book.Apretando() ? " (ahora)" : "",
+			            static_cast<double>(book.Adelantado()) / 1048576.0, static_cast<double>(book.Vuelto()) / 1048576.0,
+			            book.Apagado() ? ", APAGADO (vuelven)" : "", static_cast<unsigned long long>(resident.slowest_us));
+#endif
 			if (g_gentle)
 				std::printf("[ram-libres] modo suave (mas de 16 GiB): %.0f MiB de bloques libres del motor devueltos a Windows desde "
 				            "el inicio; %.0f MiB libres pero vigilados por las caches de la GPU en la ultima pasada (no se tocan); "

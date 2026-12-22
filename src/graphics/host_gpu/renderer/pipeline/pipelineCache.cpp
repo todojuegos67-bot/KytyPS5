@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h" // (ram-23: PixelQuadOperations, the disk key)
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/LinearSrt.h"
@@ -1665,14 +1666,75 @@ struct PipelineCache::ProgramCache {
 			build = ExecutableId();
 			if (build.empty()) return {};
 		}
-		auto key = fmt::format("{}|{}|features {}|subgroup {}", identity, build,
-		                       ShaderRecompiler::Frontend::TranslatorFeatureSet(), host_subgroup_size);
+		return fmt::format("{}|{}{}", identity, build, PrefetchCacheKeyTail(host_subgroup_size));
+	}
+	static std::string PrefetchCacheKeyTail(uint32_t host_subgroup_size) {
+		auto tail = fmt::format("|features {}|subgroup {}", ShaderRecompiler::Frontend::TranslatorFeatureSet(), host_subgroup_size);
 		// (KYTY_CUBE_SEAM_FIX: las lecturas de cubos se traducen de otra forma con el apagado.)
 		for (const char* name: {"KYTY_LANE_LOCAL", "KYTY_PS_WAVE_OR", "KYTY_PS_WAVE64", "KYTY_COMPUTE_WAVE64", "KYTY_CUBE_SEAM_FIX"}) {
 			const char* value = std::getenv(name);
-			key += fmt::format("|{}={}", name, value != nullptr ? value : "");
+			tail += fmt::format("|{}={}", name, value != nullptr ? value : "");
 		}
-		return key;
+		return tail;
+	}
+	// (ram-23) A cache keyed by its executable (the builds before KYTY_TRANSLATOR_ID) whose commit is one of those with this
+	// translator (`git diff` of every source of the identity against each: empty; 22/12 04:04 to 21:30): this PC, driver and
+	// settings' too, its translations are this build's. It is taken, and verified as another build's (VerifyDiskCache).
+	static bool SameTranslatorKey(std::string_view key, const std::string& identity, uint32_t host_subgroup_size) {
+		static constexpr std::string_view Commits[] = {
+		    "00d83dbaaeaeefd5dee62ae5a0630b047f5b7ace",
+		    "099e441b31db975d2a34e649fa7509182fa24a33",
+		    "00a3189988ed037da559859c27a79e21899860e1",
+		    "deed5ee25f46c2e5a3dbe0e9a26557c13137c7fb",
+		    "4a91d79732a422840601105efad7df3a10bb5770",
+		    "753ea823edfef32d8fbb9b0640201149dd51bced",
+		    "996f22ca0688bd8ad5ed2ebced0690ebd91824e3",
+		    "2f626e7b54ae735b905a84ad5dcfdc08cd71736d",
+		    "d4a210bf698af6663c7a7c3e1f2d2d5132857370",
+		    "57588994990e25b5d1c0f7faa1a6b8c23acce879",
+		    "b7863b6386c5ccb9adc0945d81c22a1eee57f12e",
+		    "363044b711b2ae88e3e1427b05d133917378e9fb",
+		    "9509fb4161729efb3e4b953bc301637c8d75d5b9",
+		    "d3fa8e7970f08403fe2a9a9435c8fb6fd3da44e5",
+		    "3c764797c6d739dbbd4328637e334da9fabe4e88",
+		    "b0144ffdfb76fe135e5eca2d8e2a3a5ddccf5b4c",
+		};
+		const auto tail = PrefetchCacheKeyTail(host_subgroup_size);
+		if (!key.starts_with(identity + "|") || !key.ends_with(tail) || key.size() < identity.size() + 1 + tail.size()) return false;
+		const auto build = key.substr(identity.size() + 1, key.size() - identity.size() - 1 - tail.size());
+		const auto bar   = build.find('|');
+		return bar != std::string_view::npos && std::ranges::find(Commits, build.substr(0, bar)) != std::end(Commits) &&
+		       build.substr(bar).find_first_not_of("0123456789|-") == std::string_view::npos;
+	}
+	// The index again with this build's key and the entries after byte `entries` of `index` as they were: beside it, then in
+	// its place (`index` too). False: nothing changed.
+	static bool RekeyDiskIndex(const std::filesystem::path& path, const std::string& key, size_t entries, std::vector<uint8_t>& index) {
+		std::vector<uint8_t> bytes;
+		bytes.reserve(index.size() + key.size());
+		CachePut(bytes, PrefetchCacheMagic);
+		CachePut(bytes, PrefetchCacheVersion);
+		CachePut(bytes, static_cast<uint32_t>(key.size()));
+		bytes.insert(bytes.end(), key.begin(), key.end());
+		bytes.insert(bytes.end(), index.begin() + static_cast<std::ptrdiff_t>(entries), index.end());
+		auto made = path;
+		made += ".tmp";
+		std::error_code error;
+		{
+			std::ofstream out(made, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+			out.close();
+			if (!out) {
+				std::filesystem::remove(made, error);
+				return false;
+			}
+		}
+		std::filesystem::rename(made, path, error);
+		if (error) {
+			std::filesystem::remove(made, error);
+			return false;
+		}
+		index = std::move(bytes);
+		return true;
 	}
 
 	template <typename T>
@@ -1901,7 +1963,10 @@ struct PipelineCache::ProgramCache {
 		} else if (!CacheGet(index, at, magic) || magic != PrefetchCacheMagic || !CacheGet(index, at, version) ||
 		           version != PrefetchCacheVersion || !CacheGet(index, at, key_size) || index.size() - at < key_size) {
 			reason = "unreadable";
-		} else if (std::string_view(reinterpret_cast<const char*>(index.data()) + at, key_size) != disk.key) {
+		} else if (const std::string_view kept(reinterpret_cast<const char*>(index.data()) + at, key_size);
+		           kept != disk.key &&
+		           !(TranslatorKeyOn() && SameTranslatorKey(kept, identity, host_subgroup_size) && // (ram-23)
+		             RekeyDiskIndex(index_path, disk.key, at + key_size, index) && (key_size = static_cast<uint32_t>(disk.key.size())) != 0)) {
 			reason = "made by another build, GPU, driver or translation settings";
 		} else if (TranslatorKeyOn() && data_end > CacheMaxBytes) {
 			// (ram-23: kept across builds, it only grows, by the programs whose recorded inputs changed: ~2.3 GB when new.)
