@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "device-fault.h"
+#include "local/defrag-gate.h" // (mem-22: KYTY_COMPACTA_PASO)
 #include "ram-emulador.h" // (ram-emulador: los anillos visibles por la GPU, sus vueltas y su RAM)
 
 #include <atomic>
@@ -347,8 +348,15 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	const auto native_device = static_cast<VkDevice>(graphics.device);
 	const auto raw           = static_cast<VkBufferCreateInfo>(buffer_info);
 	VkBuffer   native_buffer = VK_NULL_HANDLE;
-	EXIT_NOT_IMPLEMENTED(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(native_device, &raw, nullptr, &native_buffer) != VK_SUCCESS);
-	EXIT_NOT_IMPLEMENTED(vmaBindBufferMemory(graphics.allocator, allocation, native_buffer) != VK_SUCCESS);
+	if (DefragGate::PorPasos()) {
+		// (mem-22) Por VMA, como el constructor de arriba: el vkCreateBuffer del despachador es el envuelto, que espera a que el
+		// hilo de grabacion acabe todo lo pendiente (11,8 ms en una pasada de 32, local/defrag-gate.h). Nada encolado puede
+		// nombrar un bufer que aun no existe.
+		EXIT_NOT_IMPLEMENTED(vmaCreateAliasingBuffer(graphics.allocator, allocation, &raw, &native_buffer) != VK_SUCCESS);
+	} else {
+		EXIT_NOT_IMPLEMENTED(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(native_device, &raw, nullptr, &native_buffer) != VK_SUCCESS);
+		EXIT_NOT_IMPLEMENTED(vmaBindBufferMemory(graphics.allocator, allocation, native_buffer) != VK_SUCCESS);
+	}
 	m_buffer     = native_buffer;
 	m_allocation = allocation;
 	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {

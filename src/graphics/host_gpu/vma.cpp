@@ -270,9 +270,11 @@ bool GraphicContext::CreateAllocator() {
 		VmaPoolCreateInfo pool {};
 		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &allocation, &type) == VK_SUCCESS) {
 			pool.memoryTypeIndex = type;
-			// (mem-22) En una tarjeta corta, 13 MiB de este pool ocupaban 64: bloques pequenos.
-			g_texture_block = small_video_memory ? MemoriaAhorro::BloqueVideo(std::getenv("KYTY_TEXTURA_BLOQUE_MB"), TexturePoolBlock, GetTotalMemoryBudget())
-			                                     : TexturePoolBlock;
+			// (mem-22) En una tarjeta corta, 13 MiB de este pool ocupaban 64; en una grande, cientos de MiB de huecos: bloques
+			// pequenos (local/memoria-ahorro.h).
+			g_texture_block = MemoriaAhorro::BloqueVideo(std::getenv("KYTY_TEXTURA_BLOQUE_MB"), TexturePoolBlock,
+			                                             small_video_memory ? std::min(GetTotalMemoryBudget(), MemoriaAhorro::VideoGrande - 1)
+			                                                                : MemoriaAhorro::VideoGrande);
 			pool.blockSize       = g_texture_block;
 			if (vmaCreatePool(allocator, &pool, &g_texture_pool) != VK_SUCCESS) g_texture_pool = nullptr;
 		}

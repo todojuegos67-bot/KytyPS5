@@ -16,6 +16,13 @@
 //     veces mas a menudo en el hilo de la GPU, y lo que eso tarda en Windows con la tarjeta llena no esta medido.
 //     Si que va siempre (salvo =0) el pool de las que van a video, en tarjetas de 8 GB: 64 MiB con 13 ocupados en todo el log,
 //     hechos en el menu (pasada la mitad del presupuesto no recibe mas): bloques de 16.
+//     Y en las de 12 GiB de presupuesto o mas, donde TODAS las comprimidas viven en el: log 20261221-192649-536 (4K, 16 GB),
+//     697 MiB de huecos al final (hasta 1328): el juego suelta y pide ~25 MiB/s, un bloque de 64 casi nunca se vacia entero, y
+//     la compactacion solo entra sobre el tope. Con VMA real (tests/TexturasSimplesVmaSim.cpp 4k) los de 16 dejan muchos
+//     menos. Coste: ~5 veces mas vkAllocateMemory, cada uno 4 veces menor. En ese log las ventanas de 10 s que hicieron bloques
+//     de 64 no tienen peor fotograma que las que no hicieron ninguno (17,2-39 frente a 17,2-46 ms), y al hilo de render le
+//     sobran ~10 ms; los de 16 no estan medidos en Windows ([vram-duenos] "textura mas lenta de crear" lo dira). De 7,5 a
+//     12 GiB de presupuesto: como antes, sin medir.
 //  4. Caches de pipelines del driver (377 MiB, que el driver copia enteras a la RAM del proceso) con el almacen estatico al
 //     lado: de 9802 pipelines de la sesion solo 179 no estaban en el. KYTY_CACHE_DRIVER_MB=<n> (64, PCs de menos de 20 GiB
 //     con almacen): pasada de n MiB una cache empieza de cero UNA vez (lo que upstream hace a 256); si vuelve a pasar es que
@@ -58,9 +65,10 @@ inline uint64_t TexturaBloque() {
 	static const uint64_t n = Numero(std::getenv("KYTY_TEXTURA_BLOQUE_MB"), 0, 4, 256) * MiB;
 	return n;
 }
+constexpr uint64_t VideoGrande = 12288 * MiB; // (por debajo, small_video_memory de vma.cpp)
 // El bloque del pool de las que van a video (`antes`: el de siempre). `presupuesto`: el de la tarjeta; `texto`: el entorno.
 inline uint64_t BloqueVideo(const char* texto, uint64_t antes, uint64_t presupuesto) {
-	const uint64_t n = Numero(texto, presupuesto <= 7680 * MiB ? 16 : 0, 4, 256) * MiB;
+	const uint64_t n = Numero(texto, presupuesto <= 7680 * MiB || presupuesto >= VideoGrande ? 16 : 0, 4, 256) * MiB;
 	return n == 0 ? antes : std::min(n, antes);
 }
 inline uint64_t CacheDriver() {

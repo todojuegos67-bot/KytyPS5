@@ -439,6 +439,12 @@ private:
 	VmaDefragmentationPassMoveInfo m_defrag_pass {};
 	std::vector<DefragMove>        m_defrag_moves; // (a pass's, by its moves' order; none: ignored)
 	bool                           m_defrag_pass_open = false;
+	// (mem-22, local/defrag-gate.h) La pasada por pasos: su siguiente movimiento, el ritmo de los fotogramas, las altas y
+	// bajas de buferes que hizo la compactacion en el anterior y el movimiento mas largo.
+	uint32_t                       m_defrag_cursor = 0;
+	DefragGate::Ritmo              m_defrag_ritmo {};
+	uint64_t                       m_defrag_propios = 0;
+	double                         m_defrag_move_max_ms = 0;
 	std::future<VkResult>          m_defrag_ending;     // (the pass ending on a worker thread)
 	std::vector<VmaAllocation>     m_defrag_free_later; // (moved allocations of new buffers destroyed meanwhile)
 	uint64_t                       m_defrag_next_check = 0;

@@ -58,6 +58,7 @@ volatile std::atomic<uint32_t> kyty_local_async_lod_stats_mode {1};
 // KYTY_UPLOAD_LANES (local/async-upload.h): 1 = one upload lane (default), 2 = two, 3 = two with the order checks.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_upload_lanes {1};
 extern volatile std::atomic_uint32_t kyty_local_frame_pipeline_mode;
+extern volatile std::atomic<uint32_t> kyty_local_buffer_reclaim_mode; // KYTY_BUFFER_RECLAIM (streamBuffer.cpp)
 }
 
 #include "common/assert.h"
@@ -5447,12 +5448,26 @@ void BufferCache::Defragment(uint64_t tick) {
 	// (vram-huecos, local/defrag-gate.h) Con bloques fijos (KYTY_VRAM_HUECOS, vma.cpp): la puerta por bloque y FAST de 32.
 	const uint64_t     block   = m_graphics.game_buffer_pool_block;
 	auto*              allocator = m_graphics.allocator;
-	if (pool == nullptr || (m_defrag == nullptr && tick < m_defrag_next_check)) return;
+	if (pool == nullptr) return;
+	// (mem-22) Por pasos (local/defrag-gate.h). (Sin el hilo que suelta los buferes, uno borrado con la pasada a medias se
+	// llevaria una asignacion que VMA aun tiene en ella: entonces, de una vez.)
+	const bool pasos = DefragGate::PorPasos() && kyty_local_buffer_reclaim_mode.load(std::memory_order_relaxed) != 0;
+	if (pasos) {
+		DefragGate::Fotograma(m_defrag_ritmo,
+		                      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+		                      LiveCounters::Value(LiveCounters::BufferRegistrations), m_defrag_propios);
+		m_defrag_propios = 0;
+	}
+	if (m_defrag == nullptr && tick < m_defrag_next_check) return;
 	if (m_defrag_ending.valid()) {
 		if (m_defrag_ending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
 		const auto result = m_defrag_ending.get();
 		// (Moved allocations of new buffers destroyed while the pass ended: EraseRetired.)
-		for (auto* allocation: m_defrag_free_later) vmaFreeMemory(allocator, allocation);
+		// (mem-22: en el hilo que suelta los buferes; una que vacia un bloque es un vkFreeMemory.)
+		for (auto* allocation: m_defrag_free_later) {
+			if (pasos) ReclaimRawBuffer(allocator, nullptr, allocation);
+			else vmaFreeMemory(allocator, allocation);
+		}
 		m_defrag_free_later.clear();
 		m_defrag_moves.clear();
 		ReleaseBufferFrees();
@@ -5464,6 +5479,7 @@ void BufferCache::Defragment(uint64_t tick) {
 		BufferCache*                          cache;
 		std::chrono::steady_clock::time_point start;
 		bool                                  on    = false;
+		double                                aviso = 4.0;
 		uint32_t                              moves = 0, ignored = 0;
 		double                                begin_ms = 0;
 		~Timed() {
@@ -5471,13 +5487,15 @@ void BufferCache::Defragment(uint64_t tick) {
 			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 			cache->m_defrag_ms += ms;
 			cache->m_defrag_max_ms = std::max(cache->m_defrag_max_ms, ms);
-			if (ms >= 4.0)
+			if (ms >= aviso)
 				std::printf("Game buffers compacting: a flip's pass took %.2f ms (%u moves, %u ignored; VMA's pass begin %.2f "
 				            "ms)\n",
 				            ms, moves, ignored, begin_ms);
 		}
 	} timed {this, start};
-	if (m_defrag_pass_open) {
+	if (pasos) timed.aviso = 1.0;
+	const bool a_medias = m_defrag_pass_open && m_defrag_cursor < m_defrag_pass.moveCount;
+	if (m_defrag_pass_open && !a_medias) {
 		for (const auto& move: m_defrag_moves)
 			if (move.source && m_slot_buffers.is_allocated(move.source)) return; // (one the GPU may still read)
 		// (A new buffer destroyed since: its memory and the moved allocation go with the pass. EraseRetired.)
@@ -5490,7 +5508,7 @@ void BufferCache::Defragment(uint64_t tick) {
         });
 		return;
 	}
-	if (m_defrag == nullptr) {
+	if (m_defrag == nullptr && !a_medias) {
 		m_defrag_next_check = tick + 120;
 		VmaStatistics statistics {};
 		vmaGetPoolStatistics(allocator, pool, &statistics);
@@ -5512,22 +5530,50 @@ void BufferCache::Defragment(uint64_t tick) {
 	}
 	// (On the command buffer being recorded, outside a speculation: MoveSpilledBufferBack.)
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || Spec::Current() != nullptr) return;
-	// (The allocations of buffers erased before it stay till its end: their free on the reclaimer's thread waits.)
-	if (!HoldBufferFrees()) return;
-	timed.on         = true;
-	const auto begun = vmaBeginDefragmentationPass(allocator, m_defrag, &m_defrag_pass);
-	timed.begin_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-	if (begun != VK_INCOMPLETE) {
-		ReleaseBufferFrees();
-		EndDefragmentation();
-		return;
+	uint32_t tope = UINT32_MAX;
+	if (pasos) {
+		const bool justo = m_defrag_ritmo.sequia + 1 >= DefragGate::EsperaUrgente &&
+		                   m_graphics.GetVideoMemoryRoom() < DefragGate::SitioJusto;
+		tope = DefragGate::Movimientos(m_defrag_ritmo, a_medias, justo);
+		if (tope == 0) {
+			if (!a_medias || !DefragGate::Abandona(m_defrag_ritmo)) return;
+			// (Demasiado tiempo sin un fotograma bueno: la pasada termina con lo hecho, y lo que retiene se suelta.)
+			for (; m_defrag_cursor < m_defrag_pass.moveCount; ++m_defrag_cursor) {
+				m_defrag_pass.pMoves[m_defrag_cursor].operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
+				m_defrag_ignored++;
+			}
+			return;
+		}
 	}
-	m_defrag_passes++;
-	m_defrag_moves.assign(m_defrag_pass.moveCount, {});
-	for (uint32_t i = 0; i < m_defrag_pass.moveCount; ++i) {
+	timed.on = true;
+	if (!a_medias) {
+		// (The allocations of buffers erased before it stay till its end: their free on the reclaimer's thread waits.)
+		if (!HoldBufferFrees()) {
+			timed.on = false;
+			return;
+		}
+		const auto begun = vmaBeginDefragmentationPass(allocator, m_defrag, &m_defrag_pass);
+		timed.begin_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		if (begun != VK_INCOMPLETE) {
+			ReleaseBufferFrees();
+			EndDefragmentation();
+			return;
+		}
+		m_defrag_passes++;
+		m_defrag_moves.assign(m_defrag_pass.moveCount, {});
+		m_defrag_cursor    = 0;
+		m_defrag_pass_open = true;
+	}
+	uint64_t   movidos = 0;
+	const auto gastado = [&start] {
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+	};
+	for (uint32_t& i = m_defrag_cursor; i < m_defrag_pass.moveCount; ++i) {
 		auto&             move = m_defrag_pass.pMoves[i];
 		VmaAllocationInfo info {};
 		vmaGetAllocationInfo(allocator, move.srcAllocation, &info);
+		const int64_t     antes = pasos ? gastado() : 0;
+		if (pasos && DefragGate::PasoLleno(timed.moves, movidos, info.size, antes, tope)) break;
 		const auto key = reinterpret_cast<uint64_t>(info.pUserData);
 		const auto id  = BufferId {static_cast<uint32_t>(key >> 32u), static_cast<uint32_t>(key)};
 		auto*      old = key != 0 ? m_slot_buffers.try_get(id) : nullptr;
@@ -5547,6 +5593,13 @@ void BufferCache::Defragment(uint64_t tick) {
 		}
 		const auto begin    = old->CpuAddress();
 		const auto size     = old->Size();
+		// (mem-22) Con una lectura del juego pendiente en el, moverlo esperaria a que termine: se queda donde esta.
+		if (pasos && GuestReadbackOver(begin, size)) {
+			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
+			timed.ignored++;
+			m_defrag_ignored++;
+			continue;
+		}
 		const auto moved_id = m_slot_buffers.insert(m_graphics, m_scheduler, begin,
 		                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size,
 		                                            move.dstTmpAllocation);
@@ -5565,8 +5618,12 @@ void BufferCache::Defragment(uint64_t tick) {
 		Register(moved_id);
 		m_defrag_moves[i] = {id, moved_id};
 		timed.moves++;
+		if (pasos) {
+			movidos += info.size;
+			m_defrag_propios += 2;
+			m_defrag_move_max_ms = std::max(m_defrag_move_max_ms, static_cast<double>(gastado() - antes) / 1e6);
+		}
 	}
-	m_defrag_pass_open = true;
 }
 
 void BufferCache::EndDefragmentation() {
@@ -5579,12 +5636,15 @@ void BufferCache::EndDefragmentation() {
 	m_defrag_free_after = statistics.blockBytes - statistics.allocationBytes;
 	DefragGate::Finished(m_defrag_gate, m_defrag_free_after, stats.deviceMemoryBlocksFreed, stats.bytesFreed); // (vram-huecos)
 	std::printf("Game buffers compacted: %u moved (%llu MiB, %u ignored), %u blocks freed (%llu MiB); %llu MiB of %llu MiB "
-	            "free; %u passes, %.1f ms (at most %.2f in a flip)\n",
+	            "free; %u passes, %.1f ms (at most %.2f in a flip, %.2f a move; %llu flips put off)\n",
 	            stats.allocationsMoved, static_cast<unsigned long long>(stats.bytesMoved >> 20u), m_defrag_ignored,
 	            stats.deviceMemoryBlocksFreed, static_cast<unsigned long long>(stats.bytesFreed >> 20u),
 	            static_cast<unsigned long long>(m_defrag_free_after >> 20u),
-	            static_cast<unsigned long long>(statistics.blockBytes >> 20u), m_defrag_passes, m_defrag_ms, m_defrag_max_ms);
+	            static_cast<unsigned long long>(statistics.blockBytes >> 20u), m_defrag_passes, m_defrag_ms, m_defrag_max_ms,
+	            m_defrag_move_max_ms, static_cast<unsigned long long>(m_defrag_ritmo.aplazados));
 	m_defrag_passes = m_defrag_ignored = 0;
+	m_defrag_move_max_ms = 0;
+	m_defrag_ritmo.aplazados = 0;
 	m_defrag_ms = m_defrag_max_ms = 0;
 }
 
