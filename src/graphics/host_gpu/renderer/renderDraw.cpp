@@ -37,6 +37,7 @@
 #include "libs/errno.h"
 #include "live-census.h"
 #include "live-counters.h"
+#include "ruta-normal.h"
 #include "parpadeos.h"
 #include "live-switch.h"
 #include "device-fault.h"
@@ -2268,7 +2269,8 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	XprCapture::g_state.pending.reset(); // a capture never spans two draws
 	KYTY_PROFILER_FUNCTION();
-	FrameCapture::Scope frame_capture("DrawIndex", false);
+	FrameCapture::Scope      frame_capture("DrawIndex", false);
+	const RutaNormal::Medida normal(LiveCounters::g_single_writer, args.gpu_args != 0 ? RutaNormal::DibujoGpu : RutaNormal::DibujoIndices);
 	if (FrameCapture::Active()) {
 		FrameCapture::g_call.index       = reinterpret_cast<uint64_t>(args.index_addr);
 		FrameCapture::g_call.index_size  = args.index_type_and_size;
@@ -2456,7 +2458,8 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
-	FrameCapture::Scope frame_capture("DrawAuto", false);
+	FrameCapture::Scope      frame_capture("DrawAuto", false);
+	const RutaNormal::Medida normal(LiveCounters::g_single_writer, args.gpu_args != 0 ? RutaNormal::DibujoGpu : RutaNormal::DibujoSinIndices);
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);

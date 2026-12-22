@@ -15,6 +15,7 @@
 #include "parallel-pages.h"
 #include "readback-queue.h"
 #include "result-snapshots.h"
+#include "prestamo-vectores.h" // (render-22b: KYTY_PRESTAMO)
 #include "lecturas-gpu.h" // (KYTY_LECTURAS_GPU)
 #include "local-platform.h"
 #include "fresh-memory.h"
@@ -1627,7 +1628,8 @@ bool BufferCache::TryServeResultSnapshot(uint64_t vaddr, uint64_t size, bool is_
 	const uint64_t     window_begin = std::max(vaddr & ~(Window - 1), buffer_first);
 	const uint64_t     window_end   = std::min(std::max(window_begin + Window, last), buffer_last);
 	// The window's GPU-written pages (the tracker's), then each one's snapshot.
-	std::vector<std::pair<uint64_t, uint64_t>> dirty;
+	Prestamo::Vector<std::pair<uint64_t, uint64_t>> dirty_loan;
+	auto&                                           dirty = dirty_loan.v;
 	m_memory_tracker.ForEachDownloadRange<false>(window_begin, window_end - window_begin,
 	    [&](uint64_t a, uint64_t bytes) noexcept {
 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, a, bytes, "result snapshot");
@@ -1644,8 +1646,9 @@ bool BufferCache::TryServeResultSnapshot(uint64_t vaddr, uint64_t size, bool is_
 		uint64_t page;
 		uint32_t slot;
 	};
-	std::vector<Served> served;
-	uint64_t            own = 0;
+	Prestamo::Vector<Served> served_loan;
+	auto&                    served = served_loan.v;
+	uint64_t                 own    = 0;
 	for (const auto& [from, to]: dirty) {
 		for (uint64_t page = from & ~RS::PageMask; page < to; page += RS::PageSize) {
 			const bool mine = page >= first && page < last;
@@ -1683,7 +1686,8 @@ bool BufferCache::TryServeResultSnapshot(uint64_t vaddr, uint64_t size, bool is_
 		served.resize(out);
 	}
 	// The parts: each page's GPU-written bytes, at its slot.
-	std::vector<GuestReadback::Part> parts;
+	Prestamo::Vector<GuestReadback::Part> parts_loan; // (si la peticion se las lleva, no vuelven)
+	auto&                                 parts = parts_loan.v;
 	parts.reserve(served.size());
 	uint64_t latest = 0, beside = 0;
 	for (const auto& [page, s]: served) {

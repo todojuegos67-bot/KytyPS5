@@ -6,6 +6,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 #include "native-preparation-scratch.h"
+#include "prestamo-vectores.h"
 
 #include <algorithm>
 #include <array>
@@ -54,6 +55,25 @@ struct IndirectImage {
 	// One of them was a candidate the rule before kept (in the class that won its tally: an FMASK there failed the
 	// specialization): the specialization is not the one the rule before made (MaterializeReport::fmask_changed).
 	bool                         stale_changed      = false;
+};
+
+// (KYTY_PRESTAMO: los vectores de una tabla prestados del hilo; `keys` aparte, que KeyOrder trae las suyas. Los que la
+// tabla se lleve al moverse quedan vacios aqui y no se devuelven.)
+struct IndirectImageLoan {
+	IndirectImage table;
+	explicit IndirectImageLoan(bool keys) {
+		if (keys) table.keys = Prestamo::Pedir<uint32_t>();
+		table.candidates  = Prestamo::Pedir<uint32_t>();
+		table.descriptors = Prestamo::Pedir<DescriptorValue>();
+	}
+	~IndirectImageLoan() { Return(table); }
+	IndirectImageLoan(const IndirectImageLoan&)            = delete;
+	IndirectImageLoan& operator=(const IndirectImageLoan&) = delete;
+	static void Return(IndirectImage& from) {
+		Prestamo::Devolver(from.keys);
+		Prestamo::Devolver(from.candidates);
+		Prestamo::Devolver(from.descriptors);
+	}
 };
 
 struct MaterializedSnapshot {
@@ -378,7 +398,8 @@ private:
 // (0 marks a free slot, key 0 is always in). std::unordered_set hashed and allocated per probe.
 class KeyOrder {
 public:
-	explicit KeyOrder(uint64_t probes): m_mask(std::bit_ceil(2 * probes + 2) - 1), m_slots(m_mask + 1) {
+	explicit KeyOrder(uint64_t probes): m_mask(std::bit_ceil(2 * probes + 2) - 1) {
+		m_slots.resize(m_mask + 1); // (prestado vacio: todo a 0)
 		m_keys.reserve(probes + 1);
 		m_keys.push_back(0u);
 	}
@@ -398,12 +419,18 @@ public:
 			}
 		}
 	}
+	~KeyOrder() {
+		Prestamo::Devolver(m_slots);
+		Prestamo::Devolver(m_keys);
+	}
+	KeyOrder(const KeyOrder&)            = delete;
+	KeyOrder& operator=(const KeyOrder&) = delete;
 	std::vector<uint32_t> Take() { return std::move(m_keys); }
 
 private:
 	uint64_t                     m_mask;
-	std::vector<uint32_t>        m_slots;
-	std::vector<uint32_t>        m_keys;
+	std::vector<uint32_t>        m_slots = Prestamo::Pedir<uint32_t>();
+	std::vector<uint32_t>        m_keys  = Prestamo::Pedir<uint32_t>();
 };
 
 // KYTY_FMASK_INDIRECTO: 1 on, 0 off; unset: on with KYTY_FMASK_FONDO (FmaskFondoOn), off without it (21/12: with the
@@ -482,9 +509,12 @@ bool FinishIndirectImage(const ImageResource& image, std::vector<DescriptorValue
 			}
 		}
 	}
-	std::vector<IndirectImageClass> classes;
-	std::vector<uint32_t>           tally;
-	std::vector<uint32_t>           shape(probed.size(), UINT32_MAX);
+	Prestamo::Vector<IndirectImageClass> classes_loan;
+	Prestamo::Vector<uint32_t>           tally_loan, shape_loan;
+	auto&                                classes = classes_loan.v;
+	auto&                                tally   = tally_loan.v;
+	auto&                                shape   = shape_loan.v;
+	shape.resize(probed.size(), UINT32_MAX);
 	for (uint32_t index = 0; index < probed.size(); index++) {
 		if (NullImageDescriptor(probed[index])) {
 			continue;
@@ -593,8 +623,10 @@ bool MaterializeDenseIndirectImage(const DescriptorSource::IndirectImage& indire
 		MakeRangeReadable(runtime, base + indirect.table_offset,
 		                  static_cast<uint64_t>(enumerated) << DenseDescriptorShift);
 	}
-	IndirectImage next;
-	std::vector<DescriptorValue> probed;
+	IndirectImageLoan                 next_loan(true);
+	auto&                             next = next_loan.table;
+	Prestamo::Vector<DescriptorValue> probed_loan;
+	auto&                             probed = probed_loan.v;
 	probed.reserve(enumerated);
 	next.keys.reserve(enumerated);
 	for (uint32_t key = 0; key < enumerated; key++) {
@@ -684,9 +716,11 @@ bool MaterializeAddressProbeIndirectImage(const DescriptorSource::IndirectImage&
 		}
 	}
 
-	IndirectImage next;
-	next.keys = keys.Take();
-	std::vector<DescriptorValue> probed;
+	IndirectImageLoan next_loan(false);
+	auto&             next = next_loan.table;
+	next.keys              = keys.Take();
+	Prestamo::Vector<DescriptorValue> probed_loan;
+	auto&                             probed = probed_loan.v;
 	probed.reserve(next.keys.size());
 	// The T#s of the keys below a bound from one clean read of the table's start (a light table's keys are light
 	// indices: its ~30 T# reads, each with its own GPU-ownership checks, became one), the others one at a time, as all
@@ -792,9 +826,11 @@ bool MaterializeIndirectImage(const DescriptorSource::IndirectImage& indirect,
 		}
 	}
 
-	IndirectImage next;
-	next.keys = keys.Take();
-	std::vector<DescriptorValue> probed;
+	IndirectImageLoan next_loan(false);
+	auto&             next = next_loan.table;
+	next.keys              = keys.Take();
+	Prestamo::Vector<DescriptorValue> probed_loan;
+	auto&                             probed = probed_loan.v;
 	probed.reserve(next.keys.size());
 	const auto heap_size = ScalarBufferSize(heap);
 	const auto heap_base = heap.Base48() & ~uint64_t {3};
@@ -839,6 +875,7 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
                                 MaterializeWorkspace& workspace, MaterializeReport* report) {
 	auto& snapshot = workspace.materialized;
 	// A previous failed transaction must not supply state to this invocation.
+	for (auto& table: snapshot.indirect_images) IndirectImageLoan::Return(table);
 	snapshot.indirect_images.clear();
 	snapshot.resources.uniform_fill = {};
 	snapshot.resources.images.clear();
@@ -895,7 +932,8 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
 			const bool            dense     = indirect.key_bound != 0u;
 			const bool            has_bound = dense && indirect.bound_source !=
 			                                               DescriptorSource::IndirectImage::NoBoundSource;
-			std::vector<uint32_t> requests;
+			Prestamo::Vector<uint32_t> requests_loan;
+			auto&                      requests = requests_loan.v;
 			if (!dense) {
 				requests.push_back(indirect.material_source);
 			}
@@ -905,7 +943,8 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
 			}
 			SrtRuntime clean_runtime  = runtime;
 			clean_runtime.read_memory = runtime.read_specialization_memory;
-			std::vector<DescriptorValue> tables;
+			Prestamo::Vector<DescriptorValue> tables_loan;
+			auto&                             tables = tables_loan.v;
 			if (!EvaluateDescriptorSources(program, requests, clean_runtime, tables)) {
 				return fail("an indirect image table source did not evaluate");
 			}
@@ -948,6 +987,8 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
 			if (table.descriptors.size() > 1u) {
 				table.resource = image_index;
 				snapshot.indirect_images.push_back(std::move(table));
+			} else {
+				IndirectImageLoan::Return(table);
 			}
 		} else {
 			auto descriptor = *cursor++;
@@ -1407,7 +1448,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, Materialize
 		root.indirect_search_iterations = ImageResource::RuntimeIndirectSearch;
 		next_snapshot.flattened_srt[root.indirect_mapping_offset] = mapping;
 		next_snapshot.flattened_srt.resize(mapping + 1u + table.keys.size() * 2u);
-		std::vector<uint32_t> order(table.keys.size());
+		Prestamo::Vector<uint32_t> order_loan;
+		auto&                      order = order_loan.v;
+		order.resize(table.keys.size());
 		std::iota(order.begin(), order.end(), 0u);
 		std::ranges::sort(order, {}, [&](uint32_t index) { return table.keys[index]; });
 		next_snapshot.flattened_srt[mapping] = static_cast<uint32_t>(table.keys.size());
@@ -2123,10 +2166,10 @@ void CompactPlanMemoryInfo(ResourcePlan& plan) {
 	std::vector<MemoryInfo>().swap(plan.memory_info);
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
-                          MaterializeReport* report, ResourceSpecializationGuard* shape_guard,
-                          const ResourceSpecialization** borrowed_specialization) {
+static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRuntime& runtime,
+                                     ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                                     MaterializeReport* report, ResourceSpecializationGuard* shape_guard,
+                                     const ResourceSpecialization** borrowed_specialization) {
 	if (report != nullptr) {
 		*report = {};
 	}
@@ -2172,6 +2215,65 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		*borrowed_specialization = nullptr;
 	}
 	return true;
+}
+
+namespace {
+
+// (KYTY_PRESTAMO=2) Una materializacion y todo lo que devuelve.
+struct MaterializeOutcome {
+	bool                   made = false;
+	ResourceSnapshot       snapshot;
+	ResourceSpecialization specialization;
+	MaterializeReport      report;
+
+	// Sin prestamos ni guarda: vectores nuevos, como antes.
+	void Reference(const ResourcePlan& program, const SrtRuntime& runtime) {
+		const bool was = std::exchange(Prestamo::t_apagado, true);
+		made           = MaterializeResourcesOnce(program, runtime, snapshot, specialization, &report, nullptr, nullptr);
+		Prestamo::t_apagado = was;
+	}
+	[[nodiscard]] bool Same(bool other_made, const ResourceSnapshot& other, const ResourceSpecialization& other_specialization,
+	                        const MaterializeReport* other_report) const {
+		if (made != other_made) return false;
+		if (other_report != nullptr &&
+		    (report.reason != other_report->reason || report.dropped_candidates != other_report->dropped_candidates ||
+		     report.dropped_shapes != other_report->dropped_shapes || report.dropped_summary != other_report->dropped_summary ||
+		     report.fmask_changed != other_report->fmask_changed))
+			return false;
+		return !made || (snapshot.buffers == other.buffers && snapshot.images == other.images &&
+		                 snapshot.samplers == other.samplers && snapshot.flattened_srt == other.flattened_srt &&
+		                 snapshot.user_data == other.user_data && snapshot.uniform_fill == other.uniform_fill &&
+		                 specialization == other_specialization);
+	}
+};
+
+} // namespace
+
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                          MaterializeReport* report, ResourceSpecializationGuard* shape_guard,
+                          const ResourceSpecialization** borrowed_specialization) {
+	if (Prestamo::Modo() != 2) [[likely]]
+		return MaterializeResourcesOnce(program, runtime, snapshot, specialization, report, shape_guard, borrowed_specialization);
+	// Comprobado: la de siempre antes y despues. Si esas dos no son iguales, la memoria del juego cambio entre medias.
+	MaterializeOutcome before, after;
+	before.Reference(program, runtime);
+	const bool made = MaterializeResourcesOnce(program, runtime, snapshot, specialization, report, shape_guard, borrowed_specialization);
+	after.Reference(program, runtime);
+	const auto& used = made && borrowed_specialization != nullptr && *borrowed_specialization != nullptr
+	                       ? **borrowed_specialization
+	                       : specialization;
+	Prestamo::g_comprobadas.fetch_add(1, std::memory_order_relaxed);
+	if (!before.Same(after.made, after.snapshot, after.specialization, &after.report)) {
+		Prestamo::g_movidas.fetch_add(1, std::memory_order_relaxed);
+	} else if (!before.Same(made, snapshot, used, report)) {
+		if (Prestamo::g_distintas.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::printf("[prestamo] DISTINTA: shader %016llx, con prestamos %d, sin ellos %d\n",
+			            static_cast<unsigned long long>(program.shader_hash), made ? 1 : 0, before.made ? 1 : 0);
+			std::fflush(stdout);
+		}
+	}
+	return made;
 }
 
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization) {

@@ -19,6 +19,8 @@
 #include "local/native-memory.h"
 #include "local/ram-desglose.h" // (ram-desglose, 12-21; mem-22: solo con KYTY_RAM_DESGLOSE=1, en su hilo)
 #include "local/ram-vistas.h" // (mem-22) lo que Windows cuenta dos veces, en su hilo
+#include "local/prestamo-vectores.h" // (render-22b) linea [prestamo] con KYTY_PRESTAMO=2
+#include "local/ruta-normal.h" // (render-22b) linea [ruta-normal] cada 10 s en el hilo de las lineas [ram]
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -26,6 +28,8 @@
 #include <pdh.h>
 #include <psapi.h>
 #endif
+
+namespace Libs::Graphics::FrameGen { uint64_t GuestFlips(); } // (frame-gen.cpp)
 
 namespace Port::Metricas {
 
@@ -197,6 +201,12 @@ inline void StartMemoryThread() {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 		for (;;) {
 			SampleMemory();
+			RutaNormal::Informe(Libs::Graphics::FrameGen::GuestFlips());
+			if (Prestamo::Modo() == 2) // (KYTY_PRESTAMO=2: lo comprobado hasta ahora; distintas tiene que ser 0)
+				std::printf("[prestamo] comprobadas %llu, distintas %llu, con la memoria cambiando entre medias %llu\n",
+				            static_cast<unsigned long long>(Prestamo::g_comprobadas.load(std::memory_order_relaxed)),
+				            static_cast<unsigned long long>(Prestamo::g_distintas.load(std::memory_order_relaxed)),
+				            static_cast<unsigned long long>(Prestamo::g_movidas.load(std::memory_order_relaxed)));
 			std::this_thread::sleep_for(std::chrono::seconds(10));
 		}
 	}).detach();

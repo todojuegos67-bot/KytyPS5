@@ -42,6 +42,7 @@
 #include "device-fault.h"
 #include "speculation-state.h"
 #include "live-census.h"
+#include "ruta-normal.h"
 #include "live-counters.h"
 
 #include <algorithm>
@@ -807,6 +808,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		return;
 	}
+	// (KYTY_RUTA_NORMAL: from here on, the normal path; each exit below says what it was.)
+	RutaNormal::Medida normal(LiveCounters::g_single_writer && Spec::Current() == nullptr, RutaNormal::DespachoSaltado);
 	// A direct dispatch of no thread groups (with thread dimensions: no threads) runs nothing: skipped before its
 	// program is prepared (about 60 a frame at 1-1, each evaluating its resource tables first).
 	if (indirect_args == 0 && (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0)) return;
@@ -866,6 +869,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		    .thread_dimensions  = (mode & DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0};
 		if (DemonsSouls::TryLinearCopy(dispatch, m_context.GetBufferCache(), thread_group_x, thread_group_y,
 		                               thread_group_z, mode)) {
+			normal.Es(RutaNormal::DespachoCopia);
 			TableDispatchSeen(sh_ctx.GetCs(), "dispatch: linear copy", thread_dimensions);
 			ResetBindings();
 			return;
@@ -957,6 +961,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		m_linear_copy_shader     = sh_ctx.GetCs().cs_regs.data_addr;
 		m_linear_copy_generation = shader_generation;
+		normal.Es(RutaNormal::DespachoCopia);
 		TableDispatchSeen(sh_ctx.GetCs(), "dispatch: linear copy", use_thread_dimensions);
 		ResetBindings();
 		return;
@@ -969,6 +974,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_meta_clears[MetaClearKey(sh_ctx.GetCs())] = cleared;
 		}
 		if (FrameCapture::Active()) FrameCapture::g_call.consumed = "meta_clear";
+		normal.Es(RutaNormal::DespachoMetadatos);
 		TableDispatchSeen(sh_ctx.GetCs(), "dispatch: meta clear", use_thread_dimensions);
 		ResetBindings();
 		return;
@@ -989,6 +995,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	if (image_clear) {
 		if (FrameCapture::Active()) FrameCapture::g_call.consumed = "image_clear";
+		normal.Es(RutaNormal::DespachoBorrado);
 		TableDispatchSeen(sh_ctx.GetCs(), "dispatch: image clear", use_thread_dimensions);
 		ResetBindings();
 		return;
@@ -1112,6 +1119,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			return;
 		}
 	}
+	normal.Es(m_dispatch_declined != nullptr && std::string_view(m_dispatch_declined).starts_with("dispatch: no")
+	              ? RutaNormal::DespachoNuevo // ("nothing learned", "not seen": TableDispatch)
+	              : RutaNormal::DespachoRechazado);
 	TableDispatchSeen(sh_ctx.GetCs(), nullptr, use_thread_dimensions);
 	buffer.EndRendering();
 	auto& pipeline = fondo_pipeline != nullptr
