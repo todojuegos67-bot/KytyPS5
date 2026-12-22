@@ -2477,9 +2477,11 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 		LOGF("frame generation: DLSS-G is not supported on this device\n");
 		std::printf("Frame generation: DLSS-G is not supported on this device\n");
 		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "esta tarjeta no tiene DLSS frame generation (RTX 40 o posterior)";
+		if (!lanzada) (void)DlssgCargar(false); // (rev-22: Reflex y PCL, cargados con ella, tampoco se quedan)
 		return;
 	}
 	if (!DlssgFunciones()) {
+		if (!lanzada) (void)DlssgCargar(false);
 		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "a Streamline le faltan funciones de DLSS-G";
 		return;
 	}
