@@ -22,6 +22,7 @@
 #include "libs/saveDataInfo.h"  // (bossrush1) BlockForExit / FlushAll / MountedSlots
 #include "loader/demonsSoulsWarp.h" // (bossrush1) QueueCommand / PlayerPlace
 #include "kernel/fileSystem.h" // (bossrush1) OpenSaveWrites
+#include "port/ds-letra.h" // (lanzador-fx4) the launcher's letters fitted to the pixel grid
 #include "port/ds-style.h" // (trucos11) the Demon's Souls remake look
 #include "port/ds-niebla.h" // (bossrush-niebla2) the Boss Rush travel's fog-gate fog and title
 #include "port/ds-bossrush-ui.h" // (bossrush-ui) the Boss Rush panel's cinematic list
@@ -1927,6 +1928,7 @@ bool Page(float width, float height, float unit) {
 // description panel on the right.
 std::string g_desc_title, g_desc_text;
 float       g_unit = 1.0f;
+#include "port/ds-mov.inc" // (lanzador-fx4) the launcher's motion
 
 void Describe(const char* label, const char* tip) {
 	if (ImGui::IsItemFocused() || ImGui::IsItemHovered()) {
@@ -1971,14 +1973,39 @@ bool DropList(int count, int& current, const std::function<const char*(int)>& li
 		lx                       = std::max(lx, left);
 		float ly                 = up ? at.y - lh : at.y + h;
 		ly                       = std::clamp(ly, top, std::max(top, bottom - lh));
+		// (lanzador-fx4) It unfolds from its field: its height grows (a list that scrolls only fades in: its scroll needs it whole).
+		float         mov_k = 1.0f, mov_s = 1.0f;
+		const ImGuiID mov_id = ImGui::GetID("##list");
+		const bool    mov    = Mov::On() && ImGui::IsPopupOpen(mov_id, ImGuiPopupFlags_None);
+		float         lh_now = lh;
+		if (mov) {
+			mov_s = Mov::Since(mov_id);
+			mov_k = Mov::Ease(mov_s, 0.17f);
+			if (full <= lh + 0.5f && mov_k < 1.0f) {
+				lh_now = std::round(std::min(lh, itemH) + (lh - std::min(lh, itemH)) * mov_k);
+				if (up) ly = std::round(ly + lh - lh_now);
+				ImGui::SetNextWindowScroll({0.0f, 0.0f});
+			}
+		}
 		ImGui::SetNextWindowPos({lx, ly});
-		ImGui::SetNextWindowSize({std::min(lw, rightEdge - left), lh});
+		ImGui::SetNextWindowSize({std::min(lw, rightEdge - left), lh_now});
 		const ImGuiWindowFlags pf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
 		                             ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
 		                             (full > lh ? ImGuiWindowFlags_AlwaysVerticalScrollbar : ImGuiWindowFlags_NoScrollbar);
 		if (ImGui::BeginPopupEx(ImGui::GetID("##list"), pf)) { // g_popup is set from IsPopupOpen: Circle closes this list, not the menu
+			static float mov_scroll = 0.0f;
+			if (mov) {
+				// (the plate under the pointed value glides; ImGui's own colours of it off)
+				if (ImGui::IsWindowAppearing()) Mov::g_list_plate = {}, mov_scroll = ImGui::GetScrollY();
+				Mov::g_list_plate.Step(mov_scroll - ImGui::GetScrollY());
+				mov_scroll = ImGui::GetScrollY();
+				Mov::g_list_plate.Draw(ImGui::GetWindowDrawList());
+				for (const ImGuiCol c: {ImGuiCol_Header, ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive}) ImGui::PushStyleColor(c, ImVec4 {0, 0, 0, 0});
+				ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, {0.0f, 0.5f});
+			}
 			for (int i = 0; i < count; i++) {
-				const bool on = i == current;
+				const bool on      = i == current;
+				const int  mov_vtx = ImGui::GetWindowDrawList()->VtxBuffer.Size;
 				ImGui::PushID(i);
 				const char* text  = I18n::T(list(i));
 				const bool  color = on || brand;
@@ -1991,6 +2018,20 @@ bool DropList(int count, int& current, const std::function<const char*(int)>& li
 					ImGui::CloseCurrentPopup();
 				}
 				if (color) ImGui::PopStyleColor();
+				if (mov) {
+					const ImVec2 ia = ImGui::GetItemRectMin(), ib = ImGui::GetItemRectMax();
+					auto*        ldl = ImGui::GetWindowDrawList();
+					if (Mov::RowHot(ia, ib)) Mov::g_list_plate.Target(ia, ib);
+					if (on) { // (the value in use: a small gold lozenge at the right)
+						const float  r = std::round(3.2f * g_unit);
+						const ImVec2 c {std::round(ib.x - 9.0f * g_unit), std::round((ia.y + ib.y) * 0.5f)};
+						ldl->AddQuadFilled({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, IM_COL32(238, 208, 146, 235));
+					}
+					if (mov_s < 0.6f) {
+						const float k = Mov::Ease(mov_s - 0.012f * static_cast<float>(std::min(i, 14)), 0.13f);
+						Mov::Shift(ldl, mov_vtx, 0.0f, (k - 1.0f) * (up ? -7.0f : 7.0f) * g_unit, k);
+					}
+				}
 				if (on) {
 					if (ImGui::IsWindowAppearing()) {
 						ImGui::SetItemDefaultFocus();
@@ -2003,6 +2044,12 @@ bool DropList(int count, int& current, const std::function<const char*(int)>& li
 				    !ImGui::GetIO().MouseDown[0] && !ImGui::IsItemVisible())
 					ImGui::SetScrollHereY(0.5f);
 				ImGui::PopID();
+			}
+			if (mov) {
+				ImGui::PopStyleVar();
+				ImGui::PopStyleColor(3);
+				if (full > lh + 0.5f) Mov::Shift(ImGui::GetWindowDrawList(), 0, 0.0f, (mov_k - 1.0f) * (up ? -8.0f : 8.0f) * g_unit, mov_k);
+				Mov::Track({0.0f, (up ? 6.0f : -6.0f) * g_unit}, 0.0f);
 			}
 			ImGui::EndPopup();
 		}
@@ -3236,6 +3283,7 @@ bool UpdateNotice(float width, float height) {
 	} else {
 		if (ImGui::Button(I18n::T("Aceptar"), {160 * g_unit, 40 * g_unit}) || ImGui::IsKeyPressed(ImGuiKey_Escape)) g_notice_kind = NoticeNone;
 	}
+	Mov::DialogIn();
 	ImGui::End();
 	return started;
 }
@@ -4612,6 +4660,7 @@ void TipText(const char* text) {
 		ImGui::PushTextWrapPos(U(440));
 		ImGui::TextUnformatted(text);
 		ImGui::PopTextWrapPos();
+		Mov::TipIn(text);
 		ImGui::EndTooltip();
 	}
 }
@@ -4630,13 +4679,23 @@ void Tip(const char* tip) {
 		ImGui::PushTextWrapPos(U(440));
 		ImGui::TextUnformatted(I18n::T(tip));
 		ImGui::PopTextWrapPos();
+		Mov::TipIn(tip);
 		ImGui::EndTooltip();
 	}
 }
 
 // A group box (the launcher's GroupBox): its title in gold serif; the rows inside are placed from its left edge.
+// (lanzador-fx4) A box comes in when it was not there the frame before: its frame first, its rows after, one by one.
+struct {
+	int   vtx = 0, row_vtx = -1, row = 0;
+	float since = 10.0f;
+} g_box_mov;
+int g_box_count = 0; // the boxes drawn in this frame so far (their turn when the whole page comes in)
+
 void BoxBegin(const char* title, float w = 420, bool card = false) {
 	auto* dl = ImGui::GetWindowDrawList();
+	g_box_mov = {dl->VtxBuffer.Size, -1, 0, Mov::On() ? Mov::Since(ImGui::GetID(title), 0.045f * static_cast<float>(std::min(g_box_count, 6))) : 10.0f};
+	g_box_count++;
 	dl->ChannelsSplit(2);
 	dl->ChannelsSetCurrent(1);
 	g_lbox.at   = ImGui::GetCursorScreenPos();
@@ -4676,7 +4735,17 @@ void BoxEnd() {
 		dl->AddRectFilled(g_lbox.at, end, IM_COL32(9, 11, 15, 235), U(5));
 		dl->AddRect(g_lbox.at, end, IM_COL32(222, 196, 140, 95), U(5), 0, 1.0f);
 	}
+	if (Mov::On() && Mov::g_in_options) {
+		// (the selection's plate: over the box, under its rows)
+		dl->PushClipRect(g_lbox.at, end, true);
+		Mov::g_plate.Draw(dl);
+		dl->PopClipRect();
+	}
 	dl->ChannelsMerge();
+	if (g_box_mov.since < 0.7f) {
+		const float k = Mov::Ease(g_box_mov.since, Mov::kIn);
+		Mov::Shift(dl, g_box_mov.vtx, 0.0f, (1.0f - k) * U(10), k);
+	}
 	g_lbox.open = false;
 	ImGui::SetCursorScreenPos({g_lbox.at.x, end.y + U(8)});
 	ImGui::Dummy({g_lbox.w, 0});
@@ -4684,10 +4753,23 @@ void BoxEnd() {
 
 // Rows: their top (screen y) and their end (the cursor under them, the full width taken).
 float RowY() {
+	if (g_box_mov.row_vtx < 0) g_box_mov.row_vtx = ImGui::GetWindowDrawList()->VtxBuffer.Size;
 	return ImGui::GetCursorScreenPos().y;
 }
 
 void RowEnd(float y, float h = 32) {
+	if (Mov::On() && g_lbox.open) {
+		if (Mov::g_in_options && !g_popup.load()) {
+			const ImVec2 a {g_lbox.at.x + U(3), y - U(1)}, b {g_lbox.at.x + g_lbox.w - U(3), y + U(h) - U(1)};
+			if (Mov::RowHot(a, b)) Mov::g_plate.Target(a, b);
+		}
+		if (g_box_mov.since < 0.7f && g_box_mov.row_vtx >= 0) {
+			const float k = Mov::Ease(g_box_mov.since - 0.05f - Mov::kStep * static_cast<float>(std::min(g_box_mov.row, 12)), 0.18f);
+			Mov::Shift(ImGui::GetWindowDrawList(), g_box_mov.row_vtx, (1.0f - k) * U(14), 0.0f, k);
+		}
+		g_box_mov.row++;
+	}
+	g_box_mov.row_vtx = -1;
 	ImGui::SetCursorScreenPos({g_lbox.at.x, y});
 	ImGui::Dummy({g_lbox.w, U(h)});
 }
@@ -4701,7 +4783,8 @@ void Label(float y, const char* text, const char* tip, float x = 10, float maxw 
 		const float tw = ImGui::CalcTextSize(shown).x;
 		if (tw > U(maxw)) scale = std::max(0.72f, U(maxw) / tw);
 	}
-	ImGui::SetCursorScreenPos({g_lbox.at.x + U(x), y + U(4) + (1.0f - scale) * ImGui::GetFontSize() * 0.5f});
+	// (lanzador-fx4) On the same line as the field's own text (Field: 27 high, 2 down): it was some px higher.
+	ImGui::SetCursorScreenPos({g_lbox.at.x + U(x), std::floor(std::round(y + U(2)) + (U(27) - ImGui::GetFontSize() * scale) * 0.5f)});
 	if (scale < 1.0f) ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
 	if (maxw > 0) ImGui::PushClipRect({g_lbox.at.x + U(x), y}, {g_lbox.at.x + U(x + maxw), y + U(40)}, true);
 	ImGui::TextUnformatted(shown);
@@ -4722,10 +4805,42 @@ bool Field(const char* id, float y, int count, int& current, const std::function
 	const bool clicked  = ImGui::InvisibleButton("##f", size);
 	const bool disabled = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
 	const bool hot      = !disabled && (ImGui::IsItemHovered() || ImGui::IsItemFocused());
+	const ImGuiID fid   = ImGui::GetItemID();
+	const bool  held    = ImGui::IsItemActive();
 	Tip(tip);
 	if (clicked && !disabled && count > 1) ImGui::OpenPopup("##list");
 	auto*       dl    = ImGui::GetWindowDrawList();
 	const float alpha = disabled ? 0.45f : 1.0f;
+	if (Mov::On()) {
+		// (lanzador-fx4) The same field, eased: it lights up, sinks when pressed, its arrow turns while the list is open, and a
+		// new value comes in from the side it is on the list.
+		const bool   open = ImGui::IsPopupOpen("##list");
+		const float  hk   = Anim::Hot(fid, hot || open), press = Mov::Press(fid, held);
+		const float  sink = std::round(press * U(1));
+		const ImVec2 a {std::round(at.x), std::round(at.y) + sink}, b {std::round(at.x + size.x), std::round(at.y + size.y) + sink};
+		const auto   C = [](float r, float g, float bl, float al) { return ImGui::GetColorU32(ImVec4 {r / 255.0f, g / 255.0f, bl / 255.0f, al}); };
+		const float  dim = 1.0f - 0.25f * press;
+		dl->AddRectFilledMultiColor({a.x + 1, a.y + 1}, {b.x - 1, b.y - 1}, C((27 + 24 * hk) * dim, (29 + 22 * hk) * dim, (37 + 20 * hk) * dim, 1.0f), C((27 + 24 * hk) * dim, (29 + 22 * hk) * dim, (37 + 20 * hk) * dim, 1.0f),
+		                            C((20 + 16 * hk) * dim, (21 + 15 * hk) * dim, (28 + 14 * hk) * dim, 1.0f), C((20 + 16 * hk) * dim, (21 + 15 * hk) * dim, (28 + 14 * hk) * dim, 1.0f));
+		dl->AddRect(a, b, C(92 + 126 * hk, 94 + 100 * hk, 98 + 40 * hk, 0.80f + 0.20f * hk), U(3), 0, std::max(1.0f, std::round(U(0.8f))));
+		Mov::Sweep(dl, fid, hot, a, b, U(3), 1.0f);
+		static std::map<ImGuiID, std::pair<int, std::pair<double, int>>> values; // the last one, when it changed and which way
+		auto& last = values.try_emplace(fid, current, std::pair<double, int> {-10.0, 1}).first->second;
+		if (last.first != current) last = {current, {ImGui::GetTime(), current > last.first ? 1 : -1}};
+		const float vk    = Mov::Ease(static_cast<float>(ImGui::GetTime() - last.second.first), 0.17f);
+		const char* shown = I18n::T(list(current));
+		ImVec4      ink   = brand ? BrandColor(shown, kInkL) : kInkL;
+		ink.w *= alpha * vk;
+		const float fs = ImGui::GetFontSize();
+		dl->PushClipRect({a.x + U(6), a.y}, {b.x - U(22), b.y}, true);
+		dl->AddText(nullptr, 0.0f, {a.x + U(8), std::floor(a.y + (size.y - fs) * 0.5f) + (1.0f - vk) * U(8) * static_cast<float>(last.second.second)}, ImGui::GetColorU32(ink), shown);
+		dl->PopClipRect();
+		const float turn = Mov::FollowId(fid ^ 0x7131u, open ? 0.0f : 3.14159265f, 20.0f, 0.01f);
+		Mov::Chevron(dl, {std::round(b.x - U(12)), std::round((a.y + b.y) * 0.5f)}, U(4.6f), turn, ImGui::GetColorU32(ImVec4 {kGoldL.x + 0.12f * hk, kGoldL.y + 0.12f * hk, kGoldL.z + 0.10f * hk, count > 1 ? alpha : 0.25f * alpha}), std::max(1.5f, U(1.9f)));
+		const bool picked = DropList(count, current, list, at, size.x, size.y, std::max(size.x, U(250)), U(30), brand);
+		ImGui::PopID();
+		return picked;
+	}
 	dl->AddRectFilled(at, {at.x + size.x, at.y + size.y}, hot ? IM_COL32(40, 44, 58, 255) : IM_COL32(24, 26, 34, 255), U(3));
 	dl->AddRect(at, {at.x + size.x, at.y + size.y}, hot ? ImGui::GetColorU32(kGoldL) : IM_COL32(90, 92, 96, 200), U(3));
 	const char* shown = I18n::T(list(current));
@@ -4766,7 +4881,7 @@ bool LChoice(const char* label, const Choice* items, int count, std::string& val
 bool LCheck(float y, const char* label, bool& v, const char* tip, float x = 12) {
 	ImGui::SetCursorScreenPos({g_lbox.at.x + U(x), y + U(3)});
 	ImGui::PushID(label);
-	const bool changed = ImGui::Checkbox(I18n::T(label), &v);
+	const bool changed = Mov::Check(I18n::T(label), &v);
 	ImGui::PopID();
 	Tip(tip);
 	return changed;
@@ -4787,7 +4902,7 @@ bool LSlider(float y, const char* label, float& v, float lo, float hi, const cha
 	ImGui::SetCursorScreenPos({g_lbox.at.x + U(x), y + U(24)});
 	ImGui::SetNextItemWidth(U(w));
 	ImGui::PushID(label);
-	const bool changed = ImGui::SliderFloat("##s", &v, lo, hi, format);
+	const bool changed = Mov::Slider("##s", &v, lo, hi, format);
 	ImGui::PopID();
 	Tip(tip);
 	return changed;
@@ -4909,11 +5024,47 @@ bool LButton(const char* text, ImVec2 at, ImVec2 size, bool primary, ImFont* fon
 		ImGui::PushStyleColor(ImGuiCol_Border, ImVec4 {0.50f, 0.44f, 0.33f, 0.85f});
 	}
 	ImGui::PushFont(font, font_size);
+	if (Mov::On() && !souls) {
+		// (lanzador-fx4) The colours eased, a sweep of gold on focus, pressed one px down; an "  ^" / "  v" at the end of the
+		// text is drawn as an arrow that turns (and the button keeps its identity, so the focus too).
+		std::string shown = I18n::T(text);
+		int         arrow = 0;
+		if (const size_t n = shown.size(); n > 2 && shown[n - 2] == ' ' && (shown[n - 1] == '^' || shown[n - 1] == 'v')) {
+			arrow = shown[n - 1] == '^' ? 1 : 2;
+			shown.resize(n - 2);
+			while (!shown.empty() && shown.back() == ' ') shown.pop_back();
+		}
+		const ImGuiID id  = ImGui::GetID(shown.c_str());
+		const bool    off = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+		const float   hk = Anim::g_hot[id], press = Mov::Press(id, !off && ImGui::GetActiveID() == id);
+		ImGui::PushStyleColor(ImGuiCol_Button, Mov::Mix(ImGui::GetStyleColorVec4(ImGuiCol_Button), ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered), hk));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_Button));
+		ImGui::PushStyleColor(ImGuiCol_Border, Mov::Mix(ImGui::GetStyleColorVec4(ImGuiCol_Border), ImVec4 {0.90f, 0.79f, 0.56f, 1.0f}, hk * 0.85f));
+		auto*      bdl     = ImGui::GetWindowDrawList();
+		const int  vtx     = bdl->VtxBuffer.Size;
+		const bool clicked = ImGui::Button(shown.c_str(), size);
+		ImGui::PopStyleColor(3);
+		const bool   on = !off && (ImGui::IsItemHovered() || ImGui::IsItemFocused());
+		const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+		if (arrow != 0) {
+			const float tw   = ImGui::CalcTextSize(shown.c_str()).x;
+			const float turn = Mov::FollowId(id ^ 0x7131u, arrow == 1 ? 0.0f : 3.14159265f, 20.0f, 0.01f);
+			Mov::Chevron(bdl, {std::round((a.x + b.x + tw) * 0.5f + U(15)), std::round((a.y + b.y) * 0.5f)}, U(5), turn, ImGui::GetColorU32(ImVec4 {0.87f, 0.77f, 0.55f, 0.85f + 0.15f * hk}), std::max(1.5f, U(1.9f)));
+		}
+		Anim::Highlight(g_unit);
+		Mov::Sweep(bdl, id, on, a, b, ImGui::GetStyle().FrameRounding * 0.7f, 1.0f);
+		if (press > 0.0f) Mov::Shift(bdl, vtx, 0.0f, std::round(press * std::max(1.0f, U(1.2f))), 1.0f);
+		ImGui::PopFont();
+		ImGui::PopStyleColor(5);
+		Tip(tip);
+		return clicked;
+	}
 	const bool clicked = ImGui::Button(I18n::T(text), size);
 	if (souls) {
 		const bool on = ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive();
 		DrawSoulsButton(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), font, font_size, I18n::T(text),
 		                Anim::Hot(ImGui::GetItemID(), on), ImGui::IsItemActive());
+		if (Mov::On()) Mov::Sweep(ImGui::GetWindowDrawList(), ImGui::GetItemID(), on, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), U(9), 1.0f);
 	} else {
 		Anim::Highlight(g_unit); // (step5) eased hover / focus glow, border and accent bar (real time)
 	}
@@ -5135,7 +5286,7 @@ void LauncherVolume(Settings& s) {
 		ImGui::TextUnformatted(I18n::T("Volumen general"));
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(150), y + U(3)});
 		ImGui::SetNextItemWidth(U(256));
-		const bool moved = ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
+		const bool moved = Mov::Slider("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
 		s.volume = std::round(s.volume / 10.0f) * 10.0f; // (vol-suave) escalones de 10 %
 		const bool done  = ImGui::IsItemDeactivatedAfterEdit();
 		if (moved || done) VolumeChanged(s.volume, done);
@@ -5565,7 +5716,7 @@ void LauncherControls(Settings& s) {
 		ImGui::BeginDisabled(!s.rumble);
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(150), y + U(3)});
 		ImGui::SetNextItemWidth(U(256));
-		ImGui::SliderFloat("##rumble", &s.rumble_gain, 1.0f, 8.0f, I18n::T("Fuerza %.1f"));
+		Mov::Slider("##rumble", &s.rumble_gain, 1.0f, 8.0f, I18n::T("Fuerza %.1f"));
 		Tip("Fuerza de la vibración del mando.");
 		ImGui::EndDisabled();
 		RowEnd(y);
@@ -7202,7 +7353,10 @@ void DrawContrarreloj(float width, float height) {
 
 // (ds-pc-port11) Text with a dark outline (shadow) for the shaders' panel: legible over the panel and over the gold bar.
 void ShadowText(ImDrawList* dl, ImFont* font, float size, ImVec2 at, ImU32 col, const char* text, float wrap, bool outline = false) {
-	const float o = std::max(1.0f, size * 0.06f);
+	// (lanzador-fx4) Whole pixels, size and place: a size like 28.8 was baked at 29 and drawn shrunk, every letter resampled.
+	size          = std::round(size);
+	at            = {std::round(at.x), std::round(at.y)};
+	const float o = std::max(1.0f, std::round(size * 0.06f));
 	const ImU32 dark = IM_COL32(0, 0, 0, outline ? 235 : 190);
 	if (outline) {
 		for (int dx = -1; dx <= 1; dx++)
@@ -7350,7 +7504,7 @@ void VersionDialog(Settings& s) {
 		ImGui::TextColored(ImVec4 {0.93f, 0.90f, 0.84f, 1.0f}, "%s", text);
 		ImGui::PopTextWrapPos();
 		ImGui::Spacing();
-		ImGui::Checkbox(I18n::T("No volver a avisar para esta versión"), &g_ver_skip_tick);
+		Mov::Check(I18n::T("No volver a avisar para esta versión"), &g_ver_skip_tick);
 		ImGui::Spacing();
 		const ImVec2 bs {std::round(270 * u), std::round(50 * u)};
 		if (Anim::Button(I18n::T("Jugar igualmente"), bs, u)) answer = 1;
@@ -7361,6 +7515,7 @@ void VersionDialog(Settings& s) {
 		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) answer = -1;
 		ImGui::PopFont();
 		if (answer != 0) ImGui::CloseCurrentPopup();
+		Mov::DialogIn();
 		ImGui::EndPopup();
 	}
 	ImGui::PopStyleVar(2);
@@ -7372,6 +7527,50 @@ void VersionDialog(Settings& s) {
 	            g_ver_skip_tick ? ", no volver a avisar" : "");
 	std::fflush(stdout);
 	if (answer > 0) LauncherGo(s);
+}
+
+// (lanzador-fx4) The launcher's faces: Segoe UI for the text, Segoe UI Semibold for buttons and captions, a serif for the
+// titles (Windows' own files, in `dir`) and Cinzel (from the exe). KYTY_LANZADOR_LETRA=0: ImGui's own drawing of them, as
+// before; else ds-letra.h's: rasterized at the exact size they have on the screen (ImGui 1.92 bakes each size when it is
+// first used, again when the window or its scale changes), every stem and every height on whole pixels.
+void LauncherFonts(const std::filesystem::path& dir, void* cinzel, int cinzel_size) {
+	auto&       io   = ImGui::GetIO();
+	const char* v    = std::getenv("KYTY_LANZADOR_LETRA");
+	const bool  crisp = v == nullptr || v[0] != '0' || v[1] != 0;
+	const auto  config = [&](float heavier) {
+		ImFontConfig cfg;
+		cfg.OversampleH = cfg.OversampleV = 1;
+		cfg.PixelSnapH                    = true;
+		if (crisp) cfg.FontLoader = Letra::Loader();
+		else cfg.RasterizerMultiply = heavier;
+		return cfg;
+	};
+	const auto load = [&](std::initializer_list<const char*> names) -> ImFont* {
+		for (const char* name: names) {
+			std::error_code ec;
+			const auto      ttf = dir / name;
+			if (std::filesystem::exists(ttf, ec)) {
+				const ImFontConfig cfg = config(1.15f);
+				return io.Fonts->AddFontFromFileTTF(ttf.string().c_str(), 0.0f, &cfg);
+			}
+		}
+		return nullptr;
+	};
+	g_font_body  = load({"segoeui.ttf"});
+	g_font_semi  = load({"seguisb.ttf", "segoeuib.ttf"});
+	g_font_serif = load({"palab.ttf", "pala.ttf", "georgiab.ttf", "constanb.ttf", "timesbd.ttf"});
+	if (g_font_semi == nullptr) g_font_semi = g_font_body;
+	if (g_font_serif == nullptr) g_font_serif = g_font_semi;
+	if (cinzel != nullptr && cinzel_size > 0) {
+		ImFontConfig cfg         = config(1.08f);
+		cfg.FontDataOwnedByAtlas = false;
+		cfg.GlyphExtraAdvanceX   = 2.0f; // (whole pixels: the inscription's letter spacing)
+		g_font_display           = io.Fonts->AddFontFromMemoryTTF(cinzel, cinzel_size, 0.0f, &cfg);
+	}
+	if (g_font_display == nullptr) g_font_display = g_font_serif;
+	// (lanzador-fx4) Behind a dialog the launcher goes dark (ImGui's own veil is a light grey one).
+	if (Mov::On()) ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4 {0.01f, 0.012f, 0.018f, 0.62f};
+	std::printf("[port] launcher letters: %s\n", crisp ? "fitted to the pixel grid (ds-letra)" : "KYTY_LANZADOR_LETRA=0, as before");
 }
 
 void DrawLauncher(float width, float height) {
@@ -7411,6 +7610,8 @@ void DrawLauncher(float width, float height) {
 		// (lanzador-fx) The new ambience; the one of always when it is switched off or cannot be made on this card.
 		if (!FogFx::Draw(bg, width, height, ix, iy, iw, ih, 1.0f, g_background != nullptr ? g_background->Pixels : nullptr, g_bg_w, g_bg_h))
 			FogGpu::Draw(bg, width, height, ix, iy, iw, ih, 1.0f);
+#elif defined(KYTY_ARNES)
+		ArnesFondo(bg, width, height); // (tools/lanzador-ui: the ambience's frames, rendered apart)
 #endif
 	}
 	if (ImFont* f = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont(); f != nullptr) {
@@ -7577,7 +7778,7 @@ void DrawLauncher(float width, float height) {
 	const float sh_pad = U(12), sh_glass = pv.running ? U(40) : 0.0f, sh_gap = pv.running ? U(12) : 0.0f;
 	const float sh_inner = U(420) - 2.0f * sh_pad;
 	const float sh_wrap  = sh_inner - sh_glass - sh_gap;
-	const float sh_head_size = U(20), sh_detail_size = U(17);
+	const float sh_head_size = std::round(U(20)), sh_detail_size = std::round(U(17));
 	const bool  sh_button = pv.running || !pv.finished;
 	std::string sh_head, sh_detail;
 	float       sh_head_h = 0.0f, sh_detail_h = 0.0f, sh_text_h = 0.0f, sh_h = 0.0f;
@@ -8016,10 +8217,19 @@ void DrawLauncher(float width, float height) {
 		ImGui::PopStyleColor();
 		ImGui::PopStyleVar();
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {U(8), 0});
+		if (Mov::On()) Anim::SmoothScroll(); // (lanzador-fx4) the wheel moves a target, the page glides to it
 		// (ds-pc-port12) The options' labels and values 2 pt larger, in the regular face and a lighter ink.
 		ImGui::PushFont(g_font_body, U(18));
 		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4 {1.0f, 0.99f, 0.97f, 1.0f});
 		const ImVec2 origin = ImGui::GetCursorScreenPos();
+		// (lanzador-fx4) The page comes in (its boxes one after another, BoxBegin); the selection's plate, moved with the scroll.
+		static float mov_top = 0.0f;
+		const float  mov_in  = Mov::On() ? Mov::Since(ImHashStr("##opciones")) : 10.0f;
+		if (mov_in <= 0.0f) mov_top = origin.y, Mov::g_plate = {};
+		if (Mov::On()) Mov::g_plate.Step(origin.y - mov_top, g_popup.load());
+		mov_top           = origin.y;
+		Mov::g_in_options = true;
+		g_box_count       = 0;
 		ImGui::SetCursorScreenPos({origin.x + U(8), origin.y});
 		ImGui::BeginGroup();
 		LauncherUpdateBox();
@@ -8050,7 +8260,10 @@ void DrawLauncher(float width, float height) {
 				g_show_game_settings = !g_show_game_settings;
 			RowEnd(y, 46);
 		}
-		if (g_show_game_settings) LauncherGameSettings(s);
+		if (Mov::FoldBegin("juego", g_show_game_settings)) {
+			LauncherGameSettings(s);
+			Mov::FoldEnd();
+		}
 		LauncherRayTracing(s);
 		LauncherDisplay(s);
 		LauncherConfigurator(s);
@@ -8064,7 +8277,10 @@ void DrawLauncher(float width, float height) {
 				g_show_controls = !g_show_controls;
 			RowEnd(y, 46);
 		}
-		if (g_show_controls) LauncherControls(s);
+		if (Mov::FoldBegin("controles", g_show_controls)) {
+			LauncherControls(s);
+			Mov::FoldEnd();
+		}
 		LauncherAjustes(s);
 		{
 			g_lbox.at = {origin.x + U(8), RowY()};
@@ -8098,6 +8314,11 @@ void DrawLauncher(float width, float height) {
 		ImGui::PopStyleColor();
 		ImGui::PopFont();
 		ImGui::PopStyleVar();
+		Mov::g_in_options = false;
+		if (Mov::On()) {
+			if (const float k = Mov::Ease(mov_in, 0.18f); k < 1.0f) Mov::Shift(ImGui::GetWindowDrawList(), 0, (1.0f - k) * U(26), 0.0f, k);
+			Mov::Track({U(22), 0.0f}, 0.0f, false);
+		}
 		ImGui::End();
 	}
 
@@ -8113,15 +8334,24 @@ void DrawLauncher(float width, float height) {
 		char ver[256];
 		std::snprintf(ver, sizeof(ver), I18n::T("Version instalada: %s"), Update::CurrentVersion());
 		const std::string line = std::string(ver) + "  \xC2\xB7  " + Update::BuildStamp();
-		bg->AddText({U(12), height - U(26)}, IM_COL32(220, 214, 200, 230), line.c_str());
+		ShadowText(bg, ImGui::GetFont(), ImGui::GetFontSize(), {U(12), height - U(26)}, IM_COL32(220, 214, 200, 240), line.c_str(), 0.0f); // (a shadow: over bright ground too)
 		// (version-juego) The game's version beside it: "Juego 01.007.000" and a drawn tick, or in a soft red when another.
-		if (g_rt.game_version && g_rt.is_game && g_rt.is_game(s.game)) {
+		// (lanzador-fx4: the folder looked at when it changes and every 2 s, not 60-240 times a second)
+		static std::string is_game_of = "\x01";
+		static double      is_game_at = 0.0;
+		static bool        is_game    = false;
+		if (g_rt.game_version && g_rt.is_game && (is_game_of != s.game || ImGui::GetTime() - is_game_at > 2.0 || ImGui::GetTime() < is_game_at)) {
+			is_game_of = s.game;
+			is_game_at = ImGui::GetTime();
+			is_game    = g_rt.is_game(s.game);
+		}
+		if (g_rt.game_version && g_rt.is_game && is_game) {
 			RefreshGameVer(s.game);
 			const bool        good = GameVerOk();
 			const std::string gl   = "   \xC2\xB7   " + std::string(I18n::T("Juego")) + " " + GameVerShown() + (good ? "" : std::string("  (") + I18n::T("el port es para la 01.007.000") + ")");
 			const float       gx   = U(12) + ImGui::CalcTextSize(line.c_str()).x;
 			const ImU32       gc   = good ? IM_COL32(220, 214, 200, 230) : IM_COL32(232, 120, 104, 240);
-			bg->AddText({gx, height - U(26)}, gc, gl.c_str());
+			ShadowText(bg, ImGui::GetFont(), ImGui::GetFontSize(), {gx, height - U(26)}, gc, gl.c_str(), 0.0f);
 			if (good) {
 				const float  fh = ImGui::GetFontSize();
 				const float  tx = gx + ImGui::CalcTextSize(gl.c_str()).x + fh * 0.35f, ty = height - U(26);
@@ -8152,6 +8382,7 @@ void DrawLauncher(float width, float height) {
 	}
 
 	VersionDialog(s); // (version-juego) the warning at JUGAR
+	Mov::Entrance();
 	g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 	if (ctx.ColorStack.Size > colors_before) ImGui::PopStyleColor(ctx.ColorStack.Size - colors_before);
 	if (ctx.StyleVarStack.Size > vars_before) ImGui::PopStyleVar(ctx.StyleVarStack.Size - vars_before);
@@ -11892,6 +12123,7 @@ bool AccountDialog() {
 			}
 			ImGui::CloseCurrentPopup();
 		}
+		Mov::DialogIn();
 		ImGui::EndPopup();
 	}
 	ImGui::PopStyleVar(2);
@@ -12853,50 +13085,16 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		// for the titles and JUGAR (Palatino Linotype, else Georgia, Constantia or Times New Roman: Windows' own).
 		wchar_t windows[MAX_PATH + 1] = {};
 		GetWindowsDirectoryW(windows, MAX_PATH);
-		const auto fonts = std::filesystem::path(windows) / L"Fonts";
-		const auto load  = [&](std::initializer_list<const wchar_t*> names) -> ImFont* {
-			for (const wchar_t* name: names) {
-				std::error_code ec;
-				const auto      ttf = fonts / name;
-				if (std::filesystem::exists(ttf, ec)) {
-					// (launcher1) Crisp text: ImGui 1.92 rasterizes every glyph at the exact size it is drawn at, so the
-					// glyphs go 1:1 on whole pixels (PixelSnapH, no oversampling). Before: OversampleH 3 / V 2 with
-					// sub-pixel placement, drawn through the atlas' linear filter - every letter resampled (soft edges,
-					// the vertical 2x halved by the filter). A touch heavier for the dark, busy art behind.
-					ImFontConfig cfg;
-					cfg.OversampleH        = 1;
-					cfg.OversampleV        = 1;
-					cfg.PixelSnapH         = true;
-					cfg.RasterizerMultiply = 1.15f;
-					return io.Fonts->AddFontFromFileTTF(ttf.string().c_str(), 0.0f, &cfg);
-				}
-			}
-			return nullptr;
-		};
-		g_font_body  = load({L"segoeui.ttf"});
-		g_font_semi  = load({L"seguisb.ttf", L"segoeuib.ttf"});
-		g_font_serif = load({L"palab.ttf", L"pala.ttf", L"georgiab.ttf", L"constanb.ttf", L"timesbd.ttf"});
-		if (g_font_semi == nullptr) g_font_semi = g_font_body;
-		if (g_font_serif == nullptr) g_font_serif = g_font_semi;
-		// (ds-pc-port12) Cinzel (OFL) from the exe's resources: rasterized at each exact size it is pushed at (ImGui 1.92's
-		// dynamic fonts), oversampled, with a subtle letter spacing.
+		// (ds-pc-port12) Cinzel (OFL) from the exe's resources (they stay mapped for the process' life).
+		void* cinzel      = nullptr;
+		int   cinzel_size = 0;
 		if (HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(3), MAKEINTRESOURCEW(10)); res != nullptr) {
 			if (HGLOBAL mem = LoadResource(nullptr, res); mem != nullptr) {
-				void*       data = LockResource(mem);
-				const DWORD size = SizeofResource(nullptr, res);
-				if (data != nullptr && size > 0) {
-					ImFontConfig cfg;
-					cfg.FontDataOwnedByAtlas = false; // (the resource stays mapped for the process' life)
-					cfg.OversampleH          = 1; // (launcher1) 1:1 on whole pixels, as the text faces
-					cfg.OversampleV          = 1;
-					cfg.PixelSnapH           = true;
-					cfg.RasterizerMultiply   = 1.08f;
-					cfg.GlyphExtraAdvanceX   = 2.0f; // (whole pixels: the inscription's letter spacing)
-					g_font_display           = io.Fonts->AddFontFromMemoryTTF(data, static_cast<int>(size), 0.0f, &cfg);
-				}
+				cinzel      = LockResource(mem);
+				cinzel_size = static_cast<int>(SizeofResource(nullptr, res));
 			}
 		}
-		if (g_font_display == nullptr) g_font_display = g_font_serif;
+		LauncherFonts(std::filesystem::path(windows) / L"Fonts", cinzel, cinzel_size);
 	}
 	ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
 	ImGui_ImplSDLRenderer2_Init(renderer);
@@ -12908,7 +13106,8 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 	if (!g_config_mode) {
 		EnsureBackground();
 		FogGpu::g_renderer = renderer; // (11-10) the GPU fog draws through this renderer's D3D11 device
-		FogFx::Start();                // (lanzador-fx) its shaders compile on their own thread meanwhile
+		// (lanzador-fx) its shaders compile on their own thread meanwhile, (lanzador-fx4) the picture's pieces on another
+		FogFx::Start(g_rt.exe_dir + "_PipelineCache\\lanzador-fx.bin", g_background != nullptr ? g_background->Pixels : nullptr, g_bg_w, g_bg_h);
 	}
 	// (lanzador-fx) With the new ambience: the frame's time snapped to whole refreshes (even motion: no micro-stutter
 	// from the timer's jitter), the ambience's own clock (stopped while the launcher is not in front), a slow heartbeat
@@ -12925,19 +13124,28 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 	// (minimized, covered, a driver forcing it off) instead of letting it spin at thousands of frames a second.
 	int refresh_hz = 60;
 	if (SDL_DisplayMode mode {}; SDL_GetCurrentDisplayMode(0, &mode) == 0 && mode.refresh_rate >= 50) refresh_hz = mode.refresh_rate;
-	const int    every_n   = std::max(1, static_cast<int>(std::floor(refresh_hz / 60.0 + 0.1)));
-	const double frame_s   = static_cast<double>(every_n) / refresh_hz - 0.0015; // (a little early: VSync does the last bit)
+	const int    every_60  = std::max(1, static_cast<int>(std::floor(refresh_hz / 60.0 + 0.1)));
+	// (lanzador-fx4) While something of the menu moves or the user is at it (and 0.4 s after), 120 a second where the screen
+	// can: the motion is twice as fine and the answer comes sooner; at rest, 60 as before (the ambience asks for no more).
+	const int    every_120 = Mov::On() ? std::max(1, static_cast<int>(std::floor(refresh_hz / 120.0 + 0.1))) : every_60;
+	int          every_n   = every_60;
+	double       quick_to  = 0.0; // seconds of the frames' own clock
+	double       own_time  = 0.0;
 	HANDLE       pace_wait = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
 	if (pace_wait == nullptr) pace_wait = CreateWaitableTimerW(nullptr, TRUE, nullptr);
 	const Uint64 pace_freq = SDL_GetPerformanceFrequency();
 	Uint64       pace_last = SDL_GetPerformanceCounter();
 	const Uint64 fade_t0   = pace_last;
-	std::printf("[port] launcher: %d Hz, drawn every %d refresh(es) (%.1f fps)\n", refresh_hz, every_n, static_cast<double>(refresh_hz) / every_n);
+	std::printf("[port] launcher: %d Hz, drawn every %d refresh(es) (%.1f fps), every %d (%.1f fps) while the menu moves\n", refresh_hz, every_60,
+	            static_cast<double>(refresh_hz) / every_60, every_120, static_cast<double>(refresh_hz) / every_120);
 	while (g_start_result == 0) {
 		SDL_Event e;
 		while (SDL_PollEvent(&e) == 1) {
 			if (PadCaptureFeed(e)) continue; // (remap-f2) a pad button being captured for "Mapear mando"
 			if (e.type == SDL_CONTROLLERBUTTONDOWN) g_pad_last = static_cast<int>(e.cbutton.which);
+			if (e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP || e.type == SDL_MOUSEWHEEL || e.type == SDL_KEYDOWN ||
+			    e.type == SDL_CONTROLLERBUTTONDOWN)
+				quick_to = own_time + 0.4;
 			ImGui_ImplSDL2_ProcessEvent(&e);
 			if (e.type == SDL_QUIT) g_start_result = -1;
 			if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
@@ -13031,7 +13239,11 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				ImGui::GetForegroundDrawList()->AddRectFilled({0, 0}, io.DisplaySize,
 				                                              IM_COL32(0, 0, 0, static_cast<int>(255.0f * (1.0f - Anim::EaseOut(t)))));
 		}
+		Mov::Tick(); // (lanzador-fx4) what went away fades
 		ImGui::Render();
+		own_time += io.DeltaTime;
+		if (Mov::Moving()) quick_to = std::max(quick_to, own_time + 0.1);
+		every_n = own_time < quick_to ? every_120 : every_60;
 		if (!g_config_mode) SaveChanged(false); // (lanzador-recuerda) every change written as it is made, not only at JUGAR
 		SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
 		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -13040,7 +13252,8 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		SDL_RenderPresent(renderer);
 		{
 			// (launcher1) The pacing above: wait out the rest of this frame's slot, then let VSync align it.
-			const double spent = static_cast<double>(SDL_GetPerformanceCounter() - pace_last) / pace_freq;
+			const double frame_s = static_cast<double>(every_n) / refresh_hz - 0.0015; // (a little early: VSync does the last bit)
+			const double spent   = static_cast<double>(SDL_GetPerformanceCounter() - pace_last) / pace_freq;
 			if (const double rest = frame_s - spent; rest > 0.0005 && pace_wait != nullptr) {
 				LARGE_INTEGER due {};
 				due.QuadPart = -static_cast<LONGLONG>(rest * 1e7); // (relative, 100 ns units)
@@ -13086,6 +13299,7 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 	if (g_start_result > 0) *settings = g_edit;
 	// (ds-pc-port8) As Launcher-souls.ps1 (each change written at once): Salir / Esc keep the changes too.
 	if (g_start_result < 0 && !g_config_mode) Save();
+	Mov::Shutdown();
 	FogFx::Shutdown(); // (lanzador-fx) its textures, targets and shaders freed before the game starts
 	FogGpu::Shutdown();
 	FogGpu::g_renderer = nullptr;

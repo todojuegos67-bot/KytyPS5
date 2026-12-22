@@ -1,0 +1,30 @@
+# The launcher's whole tour at 1920x1080 (12 s): entrance, JUGAR, Opciones, rows, a list, the wheel, a box, a bar, a fold, the keyboard, a dialog.
+0.0 more 0
+0.0 mouse 900 620
+1.0 mouse 1640 955 0.45
+1.75 mouse 1580 1023 0.2
+2.1 click
+2.75 mouse 1700 143 0.35
+3.2 mouse 1700 257 0.35
+3.65 mouse 1700 219 0.2
+3.95 click
+4.35 mouse 1700 340 0.3
+4.75 click
+5.2 mouse 1640 560 0.25
+5.45 wheel -2
+5.7 wheel -2
+6.0 wheel -1
+6.6 key DownArrow
+6.8 key DownArrow
+7.0 key DownArrow
+7.2 key DownArrow
+7.5 key Enter
+7.8 key DownArrow
+8.0 key DownArrow
+8.25 key Enter
+8.7 mouse 1580 1023 0.3
+9.15 click
+9.6 version
+10.4 key LeftArrow
+10.75 key Escape
+11.1 mouse 210 1000 0.3
