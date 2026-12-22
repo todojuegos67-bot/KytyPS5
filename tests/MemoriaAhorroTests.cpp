@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
   Mira(!FlujoPequeno(1, 0), "KYTY_FLUJO_MB=0 como antes");
   // (2) Trozos de CopyImageWithBuffer (CopyRows: filas enteras que caben): hasta 4K a 4 bytes, uno, como con 128 MiB.
   const auto filas = [](uint64_t fila, uint64_t alto, uint64_t buf) { return std::min(alto, buf / fila); };
-  const uint64_t buf = g_fallo == 9 ? 16 * MiB : CopiaBytes();
+  const uint64_t buf = g_fallo == 9 ? 16 * MiB : CopiaBytes() != 0 ? CopiaBytes() : 128 * MiB; // (0: el de siempre, CopyRing)
   for (uint64_t w = 64; w <= 3840; w += 64) for (uint64_t h = 36; h <= 2160; h += 36) for (uint64_t b: {1, 2, 4}) {
     Mira(filas(w * b, h, buf) == h && filas(w * b, h, 128 * MiB) == h, "hasta 4K, un trozo como antes");
   }
