@@ -422,7 +422,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 	};
 	// Collection starts where the video memory use reaches the budget less its headroom (GetTotalMemoryBudget):
 	// below it a kept image costs nothing, a deleted one an upload when the game uses it again.
-	m_trigger_gc_memory       = m_graphics.GetTotalMemoryBudget();
+	m_trigger_gc_memory       = m_graphics.GetStartMemoryBudget();
 	m_start_trigger_gc_memory = m_trigger_gc_memory;
 #if KYTY_TEXTURE_OFFLOAD_SUPPORTED
 	if (TextureOffload::AnyEnabled()) {

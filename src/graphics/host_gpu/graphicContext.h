@@ -204,6 +204,8 @@ struct GraphicContext {
 	// A log line on where the video memory goes (Windows' and VMA's figures): diagnostics.
 	void                   LogVideoMemory(const char* label) const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	// (gc-reposo) The same for what is sized once at start-up: never less than the card's at rest (VramTotal::PresupuestoReposoMb).
+	[[nodiscard]] uint64_t GetStartMemoryBudget() const;
 	// `guest_texture`: an image of the guest's (Image, image.cpp), not one of the emulator's own (presenter, frame generation, super
 	// resolution): KYTY_TEXTURE_HOST_MODE=pd places only those flexibly.
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image, bool guest_texture = false);

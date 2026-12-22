@@ -518,6 +518,22 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
+uint64_t GraphicContext::GetStartMemoryBudget() const {
+	const uint64_t now   = GetTotalMemoryBudget();
+	const char*    value = std::getenv("KYTY_GC_REPOSO"); // (0: como antes, lo que Windows da en ese instante)
+	if ((value != nullptr && value[0] == '0') || g_card_bytes == 0 || !CanReportMemoryUsage() ||
+	    physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu)
+		return now;
+	const uint64_t rest = std::max(now, VramTotal::PresupuestoReposoMb(now >> 20u, g_card_bytes >> 20u) << 20u);
+	if (rest != now) {
+		std::printf("[gc-reposo] otro programa ocupa la grafica al arrancar: Windows deja %" PRIu64 " MiB; las caches se miden con "
+		            "los %" PRIu64 " MiB de la tarjeta en reposo (KYTY_GC_REPOSO=0: como antes)\n",
+		            now >> 20u, rest >> 20u);
+		std::fflush(stdout);
+	}
+	return rest;
+}
+
 // Recycling of freed images (KYTY_IMAGE_POOL). The game aliases transient render
 // targets in one heap, so the texture cache deletes and re-creates the same few
 // images every frame. An image reaches DeleteImage only after the GPU is done

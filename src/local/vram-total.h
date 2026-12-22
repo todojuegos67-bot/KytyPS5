@@ -133,4 +133,17 @@ inline uint64_t PoolTrimMb(uint64_t used, uint64_t limit) {
 	return limit != 0 && used + 64 > limit ? used + 64 - limit : 0;
 }
 
+// (gc-reposo, 22/12) El presupuesto con el que las caches de texturas y de buferes fijan UNA VEZ, al arrancar, desde
+// donde sueltan (MiB; menos el margen de GetTotalMemoryBudget: 1/8, 1 GiB como mucho). Era el que Windows daba en ese
+// instante: con otro programa ocupando la grafica al abrir el juego (log 20261222-200949-871: 7424 -> 4315 MiB durante
+// el arranque) el umbral se quedaba en 3776 MiB toda la partida, con el juego en 5100 y 7168 permitidos: 2736 texturas
+// expulsadas y 2202 vueltas a cargar en 5 minutos. Ahora, el mayor entre ese y el de la tarjeta en reposo (29/32 de su
+// memoria, lo que Windows da en una de 8 GB sin nada mas abierto). El de cada momento sigue bajandolo (el colector usa el
+// menor de los dos), asi que con la grafica ocupada de verdad se suelta igual que antes, y al quedar libre se recupera.
+inline uint64_t PresupuestoReposoMb(uint64_t now_mb, uint64_t card_mb) {
+	const uint64_t windows = card_mb / 32 * 29;
+	const uint64_t rest    = windows - (windows / 8 < GiB ? windows / 8 : GiB);
+	return now_mb > rest ? now_mb : rest;
+}
+
 } // namespace VramTotal
