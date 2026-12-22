@@ -4,10 +4,11 @@
 //     fotogramas, ninguna reserva de 0,05 MiB). Solo lo usan los indices que fabrica el emulador (PrepareIndexBuffer) y el
 //     modo KYTY_STREAM_UPLOAD=0. Los anillos "flujo" estan en VIDEO (visible por la CPU): en el fotograma 0 la memoria
 //     visible por la CPU en RAM es 272 MiB = 128+64+32+32+16, sin sitio para los dos de 64, y la de video (376) los lleva.
-//     KYTY_FLUJO_MB=<n> (8): uno de n MiB (al arrancar, como antes el de 64); lo que no quepa en el sin esperar a la GPU va al
+//     APAGADO (22/12, el usuario: parpadeos con la build nueva; 56 MiB de video no valen la duda): el de 64 de siempre.
+//     KYTY_FLUJO_MB=<n> (0; 8 lo enciende): uno de n MiB (al arrancar, como antes el de 64); lo que no quepa en el sin esperar a la GPU va al
 //     de 64 de siempre, que solo se hace entonces: nunca espera donde antes no esperaba. 0: como antes.
 //  2. Bufer de copias entre formatos (m_device_buffer, 128 MiB de video): solo CopyImageWithBuffer (color <-> profundidad),
-//     que ya copia por trozos de filas de lo que quepa. KYTY_COPIA_MB=<n> (32): de n MiB (al arrancar, como antes). Una capa de
+//     que ya copia por trozos de filas de lo que quepa. KYTY_COPIA_MB=<n> (0, APAGADO 22/12 como el 1; 32 lo enciende): de n MiB (al arrancar, como antes). Una capa de
 //     3840x2160 a 4 bytes son 31,6 MiB: los mismos comandos que con 128 hasta 4K. 0: como antes.
 //  3. Texturas comprimidas pasada la mitad del presupuesto (tarjetas de 8-12 GB): iban al pool por defecto de VMA del tipo
 //     "simple" (bloques de 64 MiB, sin compactar): 1027 MiB en bloques para 467-816 vivos. KYTY_TEXTURA_BLOQUE_MB=<n>:
@@ -55,11 +56,11 @@ inline uint64_t Numero(const char* texto, uint64_t defecto, uint64_t menor, uint
 }
 
 inline uint64_t FlujoBytes() {
-	static const uint64_t n = Numero(std::getenv("KYTY_FLUJO_MB"), 8, 1, 64) * MiB;
+	static const uint64_t n = Numero(std::getenv("KYTY_FLUJO_MB"), 0, 1, 64) * MiB;
 	return n;
 }
 inline uint64_t CopiaBytes() {
-	static const uint64_t n = Numero(std::getenv("KYTY_COPIA_MB"), 32, 4, 128) * MiB;
+	static const uint64_t n = Numero(std::getenv("KYTY_COPIA_MB"), 0, 4, 128) * MiB;
 	return n;
 }
 inline uint64_t TexturaBloque() {
