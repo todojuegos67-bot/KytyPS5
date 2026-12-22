@@ -38,6 +38,7 @@
 #include "live-census.h"
 #include "live-counters.h"
 #include "ruta-normal.h"
+#include "parpadeo-causa.h"
 #include "parpadeos.h"
 #include "live-switch.h"
 #include "device-fault.h"
@@ -1376,7 +1377,9 @@ static bool RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw, bool
 	state.programs = pipeline_cache.GetGraphicsPrograms(
 	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, buffer.GetUserConfig(),
 	    target_export_mapping, state.ps_active, state.vs_input_info, state.ps_input_info);
-	return !PipelineCache::TakeMaterializationFailure();
+	if (!PipelineCache::TakeMaterializationFailure()) return true;
+	ParpadeoCausa::Nota(ParpadeoCausa::DibujoSinTablas, state.ps_active ? pixel_shader_info.ps_regs.data_addr : 0);
+	return false;
 }
 
 static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,

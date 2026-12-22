@@ -43,6 +43,7 @@
 #include "speculation-state.h"
 #include "live-census.h"
 #include "ruta-normal.h"
+#include "parpadeo-causa.h"
 #include "live-counters.h"
 
 #include <algorithm>
@@ -905,6 +906,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
 			std::printf("Dispatch: %s dispatch of %ux%ux%u thread groups skipped, its tables did not evaluate: %s",
 			            indirect_args != 0 ? "an indirect" : "a", groups[0], groups[1], groups[2], unevaluated.c_str());
+		if (groups[0] != 0 && groups[1] != 0 && groups[2] != 0)
+			ParpadeoCausa::Nota(unevaluated.starts_with("[fmask-fondo]") ? ParpadeoCausa::DespachoCompilando : ParpadeoCausa::DespachoSinTablas,
+			                    input_info.stage.program != nullptr ? input_info.stage.program->shader_hash : census_shader);
 		ResetBindings();
 		return;
 	}
@@ -1115,6 +1119,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
 				std::printf("[fmask-fondo] CS %016llx: dispatch saltado mientras su pipeline se compila en segundo plano\n",
 				            static_cast<unsigned long long>(program.shader_hash));
+			ParpadeoCausa::Nota(ParpadeoCausa::DespachoCompilando, program.shader_hash);
 			ResetBindings();
 			return;
 		}

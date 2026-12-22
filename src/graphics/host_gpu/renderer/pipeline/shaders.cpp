@@ -1009,6 +1009,8 @@ static vk::Result CreatePipelineHandle(GraphicContext& graphics, PipelineCache::
 		t_static_hit = true;
 		return vk::Result::eSuccess;
 	}
+	if (build == PipelineBuild::Cached)
+		return cached(driver_cache) ? vk::Result::eSuccess : vk::Result::ePipelineCompileRequired;
 	// A pipeline compiled now (in no cache) is kept for the sessions after (PlayedPipelines); a driver cache's is not.
 	// Created in no pipeline cache: the capture flag takes none (VUID-vkCreateGraphicsPipelines-pNext-09617); the driver
 	// cache given before was neither searched nor added to (NVIDIA 617.42, RADV 26.0).
@@ -1665,6 +1667,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		return made;
 	};
 	const auto result = CreatePipelineHandle(graphics, pipeline, info, driver_cache, build, identity, create_compute);
+	if (build == PipelineBuild::Cached && result != vk::Result::eSuccess) { // (the caller has it compiled elsewhere)
+		pipeline.pipeline = nullptr;
+		return;
+	}
 	LOGF("PipelineTrace: vkCreateComputePipelines done result=%s pipeline=%p\n",
 	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
 	if (!ClaimedElsewhere(graphics, result) && (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) &&

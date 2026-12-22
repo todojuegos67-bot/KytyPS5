@@ -4512,9 +4512,11 @@ PipelineCache::CompileWorkers& PipelineCache::AheadWorkers() {
 }
 
 // KYTY_FMASK_FONDO's translations and pipelines (FondoCompute, TryCreateComputePipelineFondo): one background thread
-// (below normal priority, off KYTY_RENDER_CPUS), so they take no more than one core from the game.
+// (below normal priority, off KYTY_RENDER_CPUS), so they take no more than one core from the game. (parpadeo-23: two with
+// 8 CPUs or more. What waits here is dispatches missing from the picture: log 20261222-200949, 47 pipelines no cache held,
+// 43.7 s one after another, the last ones 38 s behind the first.)
 PipelineCache::CompileWorkers& PipelineCache::FondoWorkers() {
-	if (m_fondo_workers == nullptr) m_fondo_workers = std::make_unique<CompileWorkers>(1u, true);
+	if (m_fondo_workers == nullptr) m_fondo_workers = std::make_unique<CompileWorkers>(BackgroundCpus() >= 8u ? 2u : 1u, true);
 	return *m_fondo_workers;
 }
 
@@ -7845,6 +7847,51 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipelineFondo(const Shad
 			                                                ? input_info.stage.program->shader_hash
 			                                                : 0));
 		return iter->second.get();
+	}
+	// The pipeline in the map, with its recipe (as CreateComputePipeline: the next start builds it before the game).
+	const auto adopt = [&](std::unique_ptr<Pipeline> made) {
+		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(made));
+		EXIT_IF(!inserted);
+		LocalShaderWarmup::PipelineRecord recipe;
+		recipe.compute = m_program_cache->RecordedIndex(compute_program);
+		if (recipe.compute != LocalShaderWarmup::NoShader) {
+			m_program_cache->warmup.AddPipeline(recipe);
+			iter->second->recipe = LocalShaderWarmup::RecipeKey(recipe);
+		}
+		return iter->second.get();
+	};
+	// (parpadeo-23) What the driver cache (or a store) holds is made now, as every pipeline is: on the worker it was ready one to
+	// three frames later, and the dispatch - the particles' light - was missing from them, each time the game met one of
+	// these for the first time in a session (logs: 88, 95, 142 and 145 s). Only one no cache holds goes to the worker.
+	static const bool cache_first = [] {
+		const char* value = std::getenv("KYTY_FMASK_CACHE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (cache_first) {
+		const auto begin = std::chrono::steady_clock::now();
+		auto       made  = std::make_unique<Pipeline>();
+		CreatePipelineInternal(m_graphics, *made, input_info, compute_program.module, m_driver_cache, PipelineBuild::Cached);
+		const bool   from_store = LastPipelineFromStore();
+		const double ms         = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+		const bool   held       = made->pipeline != nullptr;
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64)
+			std::printf("[fmask-fondo] CS %016llx: %s (%.1f ms)\n",
+			            static_cast<unsigned long long>(input_info.stage.program != nullptr ? input_info.stage.program->shader_hash : 0),
+			            held ? "su pipeline estaba en la cache: hecha en el momento, sin saltar nada"
+			                 : "su pipeline no esta en ninguna cache: se compila en segundo plano y sus dispatches se saltan mientras",
+			            ms);
+		if (held) {
+			CuentaPipelinePartida(from_store, true); // (shcache)
+			if (KeepsRemake(m_graphics, *made, from_store)) {
+				made->remake = std::make_shared<const std::function<void(Pipeline&)>>(
+				    [this, input_info, module = compute_program.module](Pipeline& target) {
+					    CreatePipelineInternal(m_graphics, target, input_info, module, m_driver_cache, PipelineBuild::Full);
+				    });
+			}
+			MainPipelineDone();
+			return adopt(std::move(made));
+		}
 	}
 	auto job        = std::make_shared<PendingComputePipeline>();
 	job->input_info = input_info;

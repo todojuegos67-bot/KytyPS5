@@ -33,6 +33,7 @@
 #include "loader/demonsSoulsRenderSize.h" // (menu-22: RetireOldSizes)
 #include "local/tamano-vivo.h"
 #include "local/vram-vaiven.h" // (vram-vaiven)
+#include "local/parpadeo-causa.h"
 #include "local/texpool-auto.h" // (texpool-auto)
 #include "kernel/memory.h"
 #include "native-resource-state.h"
@@ -665,7 +666,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 		RegisterImage(id);
 		// (vram-vaiven) Una textura que el colector habia expulsado y el juego vuelve a pedir: aprende su plazo.
 		if (GraphicContext::TotalCapBytes() != 0)
-			(void)m_vaiven.NoteCreated(VramVaiven::Key(info.data.address, info.data.size), m_slot_images[id].AccountedSize(), m_gc_tick);
+			if (m_vaiven.NoteCreated(VramVaiven::Key(info.data.address, info.data.size), m_slot_images[id].AccountedSize(), m_gc_tick) &&
+			    m_vaiven.last_gap < 60)
+				ParpadeoCausa::Nota(ParpadeoCausa::TexturaCercana, info.data.address); // (nunca deberia: VramProp::NearTicks)
 	}
 	return id;
 }

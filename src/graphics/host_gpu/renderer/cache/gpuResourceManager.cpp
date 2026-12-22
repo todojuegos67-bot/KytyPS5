@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/gpuResourceManager.h"
+#include "local/parpadeo-causa.h"
 #include "live-census.h"
 #include "write-guard.h"
 #include "live-counters.h"
@@ -946,6 +947,7 @@ void GpuResourceManager::FreshOverwrite(uint64_t vaddr, uint64_t size) {
 }
 
 void GpuResourceManager::RunCollectors() {
+	ParpadeoCausa::Fotograma(); // (parpadeo-23: sin nada apuntado, mirar un numero)
 	// Collection runs per frame: per submission (dozens a frame here) its ages of 16 to 160 ticks
 	// were a few frames, and it deleted what the next frames used again.
 	m_texture_cache.RunGarbageCollector();
