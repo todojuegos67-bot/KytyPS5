@@ -36,7 +36,7 @@ PRE = """#version 450
 #define atan2 atan
 #define saturate(x) clamp(x, 0.0, 1.0)
 #define FX_BRANCH
-uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk, sky2, fgp, dus, emb;
+uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk, sky2, fgp, dus, emb, bkA[9], bkB[9], bkC[9], bkD[9], eddy[3], fld;
 uniform sampler2D tNoise, tArt, tLow, tBloom, tFire, tCloud, tSky, tPlane, tFogA, tFogB;
 #define TEXN(uv) textureLod(tNoise, vec2((uv).x, 1.0 - (uv).y), 0.0)
 #define TEXA(uv, lod) textureLod(tArt, uv, lod)
@@ -120,7 +120,7 @@ def target(w, h, dtype="f1"):
 
 # The same numbers as FogFx::Levels in ds-fog-fx.inc: fog lines, slices, bloom levels, bloom lines, embers, every,
 # sparks per fire, flames, the fog's extras, the sky's lines and layers. And kFogDensity, FogFxFire::kFires.
-LEVELS = {1: (200, (1, 1, 1), 2, 180, (80, 44, 30, 4), (60, 16), 2, 5, 1, 1, 480, 1), 2: (256, (1, 1, 2), 3, 270, (180, 100, 60, 8), (100, 30), 2, 10, 2, 1, 640, 2), 3: (540, (2, 3, 4), 4, 360, (330, 180, 110, 14), (140, 50), 1, 16, 2, 1, 768, 3)}
+LEVELS = {1: (184, (1, 1, 1), 2, 180, (80, 44, 30, 4), (60, 16), 2, 5, 1, 1, 480, 1), 2: (240, (1, 1, 2), 3, 270, (180, 100, 60, 8), (100, 30), 2, 10, 2, 1, 640, 2), 3: (540, (2, 3, 4), 4, 360, (330, 180, 110, 14), (140, 50), 1, 16, 2, 1, 768, 3)}
 fog_cap, slices, bloom_n, bloom_cap, embers, glow, every, sparks, flames, extra, sky_cap, sky_layers = LEVELS[LEVEL]
 FOG_DENSITY = 1.0
 SRC = open(inc, encoding="utf-8").read()
@@ -203,7 +203,15 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
     vao[name].render(moderngl.TRIANGLES, vertices=count)
     if TIMES is not None: ctx.finish(); TIMES.setdefault(name, []).append(time.process_time() - t0)
 
+_bt = tempfile.mkdtemp()
+BANKS = subprocess.Popen([build("bancos", _bt)] + [str(v) for v in slices], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 def fog_pass():
+    # (each bank now, from the launcher's own code: ds-fog-fx-bancos.inc through bancos.cpp)
+    BANKS.stdin.write("%.6f\n" % T); BANKS.stdin.flush()
+    v = np.array(BANKS.stdout.readline().split(), np.float32).reshape(-1, 4)
+    for i, n in enumerate(("bkA", "bkB", "bkC", "bkD")): progs["fog"][n].write(v[i * 9:i * 9 + 9].tobytes())
+    if "eddy" in progs["fog"]: progs["fog"]["eddy"].write(v[36:39].tobytes())
+    progs["fog"]["fld"].write(v[39].tobytes())
     run("fog", FOG[1], fw, fh, [("tNoise", noise_t), ("tPlane", plane_t)] + FT)
 
 def lod_for(w):

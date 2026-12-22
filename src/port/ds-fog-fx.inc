@@ -43,11 +43,14 @@
 // (lanzador-fx5) The fog is banks of low cloud one behind another (fogMarch), each with its crown of lumps, its light and
 // its own shade; the fires tint it and it trembles with them. The embers of always are back all over the scene, with more
 // of them from the fires, besides the dust.
+// (lanzador-fx6) Heavier and more varied: every bank has its own nature, speed and slow cycles (ds-fog-fx-bancos.inc), puffs
+// rise and come apart, eddies turn by the legs and the shield.
 // Everything is freed in Shutdown (before the game starts): about 20 MB of VRAM while the launcher is open, none after.
 #if defined(_WIN32)
 #include "port/ds-fog-fx-cielo.inc"
 #include "port/ds-fog-fx-fuego.inc"
 #include "port/ds-fog-fx-planos-datos.inc"
+#include "port/ds-fog-fx-bancos.inc"
 
 namespace FogFx {
 
@@ -70,6 +73,12 @@ cbuffer P : register(b0) {
 	float4 fgp;      // the fog's banks: x how many before the knight, y between him and the giant, z beyond
 	float4 dus;      // (lanzador-fx4) the dust: x far specks, y middle ones, z ash flakes, w the nearest, out of focus
 	float4 emb;      // (lanzador-fx5) the embers in the air: x how many, y from which one all of them leave a fire
+	float4 bkA[9];   // (lanzador-fx6) each fog bank now (ds-fog-fx-bancos.inc): x the wind's way, y up, z turned over, w how much of it
+	float4 bkB[9];   // x height, y / z its lumps' scale along and up, w density
+	float4 bkC[9];   // its puff: x, height, 1 / radius^2, w how much
+	float4 bkD[9];   // x its lumps' bite, y how soft its skin, z its seed
+	float4 eddy[3];  // x, y, 1 / radius^2, w how far it has turned (radians)
+	float4 fld;      // more or less fog now (-1..1) at the left, the knight, the giant and the right
 };
 Texture2D tNoise : register(t0);
 Texture2D tArt   : register(t1);
@@ -303,23 +312,33 @@ float fogDepth(int k, int na, int nb, int nc) {
 	if (k < na + nb) return lerp(1.50, 2.35, nb > 1 ? float(k - na) / float(nb - 1) : 0.5);
 	return lerp(2.95, 5.20, nc > 1 ? float(k - na - nb) / float(nc - 1) : 0.35);
 }
+// (lanzador-fx6) Bank k along the ground: x where there is some (masses and gaps), y how high it stands there (0..1), zw how
+// its lumps are pushed about. The same for the point and for the step towards the light: read once.
+float4 fogMass(int k, float2 q, float reg) {
+	float s = bkD[k].z;
+	float4 a = TEXN(float2(q.x * 0.075 + s, s * 1.7 + bkA[k].z * 0.042));
+	float lo = 0.54 - 0.42 * bkA[k].w - 0.30 * reg;
+	return float4(smoothstep(lo, lo + 0.34, a.r) * (1.0 + 0.45 * reg), a.b, TEXN(q * 0.19 + float2(s * 1.9, s - bkA[k].z * 0.075)).ba - 0.5);
+}
 // Bank k at a point: x how far under its surface it is (over 0: inside), in the picture's units; y how far under its mean
-// height. q: along it and up, in the world's units; h: up, in the picture's; det: the small lumps.
-float2 fogBank(float2 q, float h, float z, float k, float t, float det) {
-	float m = smoothstep(0.26, 0.64, TEXN(float2(q.x * 0.075 + k * 0.37, k * 0.291 + t * 0.0042)).r); // (masses and gaps)
-	float env = 0.036 + 0.180 * m - h;
+// height. q: along it and up, in the world's units; p: the picture's (x, height over the horizon); det: the small lumps.
+float2 fogBank(int k, float2 q, float2 p, float z, float4 ma, float det) {
+	float tall = ma.x * bkB[k].x * (0.22 + 0.35 * ma.y + 1.55 * ma.y * ma.y);
+	float env = 0.016 + 0.020 * ma.x + 0.225 * tall / (1.0 + 0.30 * tall) - p.y; // (none over the giant's knee by much)
+	// (a puff: a ball that leaves the bank; its own lumps tear it as it goes)
+	float2 pd = p - bkC[k].xy;
+	env = max(env, (1.0 - dot(pd, pd) * bkC[k].z) * 0.085 - 0.200 * (1.0 - bkC[k].w) - 0.020);
 	// (round lumps with creases between them: how far a noise is from its middle; they are pushed about and turn over)
-	float2 w = TEXN(q * 0.19 + float2(k * 0.53, k * 0.17 - t * 0.0075)).ba - 0.5;
-	float2 r = q * (0.54 + 0.34 * saturate(1.6 - z)) + w * 0.11 + float2(k * 0.71, -t * 0.0060);
-	float2 n = n3b(float3(r, k * 5.0 + t * 0.100));
+	float2 r = q * bkB[k].yz * (1.0 + 0.62 * saturate(1.6 - z)) + ma.zw * 0.12 + float2(bkD[k].z * 2.3, -bkA[k].y);
+	float2 n = n3b(float3(r, bkA[k].z));
 	float2 n2 = n * n;
 	float ep = 0.034 + 0.060 * saturate(1.7 - z); // (the near ones softer: they are out of focus)
 	float l = n2.x / (n2.x + ep) * (0.93 + 4.0 * ep) + n2.y / (n2.y + ep) * 0.42;
 	FX_BRANCH if (det > 0.01) {
-		float f = TEXN(r * 2.3 + n * 0.20 + k * 0.23).r - 0.5;
+		float f = TEXN(r * 2.3 + n * 0.20 + bkD[k].z).r - 0.5;
 		l += (f * f / (f * f + 0.022) - 0.45) * 0.24 * det;
 	}
-	return float2(env + (l - 0.58) * (0.085 + 0.115 * m), env);
+	return float2(env + (l - 0.62) * (0.080 + 0.105 * ma.x) * bkD[k].x, env);
 }
 void fogMarch(float2 fragpx, out float4 oa, out float4 ob, out float4 oc) {
 	float2 uv = fragpx * res.zw;
@@ -332,6 +351,22 @@ void fogMarch(float2 fragpx, out float4 oa, out float4 ob, out float4 oc) {
 	// The figures, blurred: rags of the banks hang round their legs (their outline: rising on them, open beside them).
 	float2 mc = TEXP(iuv, 4.0);
 	float2 cling = mc * (1.0 - mc) * 4.0;
+	// The eddies by the legs and the shield: what is there is turned round their middle, less and less outwards (picture units).
+	// (where it is dense and where it clears now: four places across the picture, all the banks alike)
+	float4 rw = float4(p.x - 0.10, p.x - 0.62, p.x - 1.14, p.x - 1.66);
+	rw = exp(-rw * rw * 9.0);
+	float reg = dot(rw, fld) / dot(rw, float4(1.0, 1.0, 1.0, 1.0));
+	float2 swk = float2(0.0, 0.0), swg = float2(0.0, 0.0);
+	FX_BRANCH if (ex > 0.5 && fgp.x + fgp.y + fgp.z > 3.5) {
+		for (int j = 0; j < 3; j++) {
+			float2 v = p - eddy[j].xy;
+			float an = eddy[j].w * exp(-dot(v, v) * eddy[j].z);
+			float cs = cos(an) - 1.0, sn = sin(an);
+			float2 mv = float2(v.x * cs - v.y * sn, -(v.x * sn + v.y * cs));
+			if (j == 0) swk += mv;
+			else swg += mv;
+		}
+	}
 	// The light behind the storm (the gap at the upper right): stronger the nearer the ray looks at it.
 	float2 gl = p - float2(1.52, 0.10);
 	float phase = 0.62 + 0.75 * exp(-dot(gl, gl) * 1.35);
@@ -374,22 +409,27 @@ void fogMarch(float2 fragpx, out float4 oa, out float4 ob, out float4 oc) {
 		FX_BRANCH if (seen > 0.0 && h < 0.62) {
 			float3 P = fogWorld(p, z);
 			float hk = exp(-(z - kZk) * (z - kZk) * 4.0), hg = exp(-(z - kZg) * (z - kZg) * 1.6);
-			float2 q = float2(P.x + t * 0.070, P.y);
-			float2 bk = fogBank(q, h, z, float(k), t, det2);
+			float2 q = P.xy + float2(bkA[k].x, 0.0) + (swk * hk + swg * hg) * z;
+			float4 ma = fogMass(k, q, reg);
+			float2 bk = fogBank(k, q, float2(p.x, h), z, ma, det2);
 			float hang = cling.x * hk * 0.045 + cling.y * hg * 0.050;
 			float under = bk.x + hang;
 			// Its body: a soft skin, thick at once under it; it lies down on the ground without a line.
-			float body = smoothstep(-0.030, 0.070, under);
-			float d = body * (0.62 + 10.0 * max(under, 0.0)) + 0.020 * smoothstep(0.42, 0.10, h);
+			// (deep in the bank a crease is only thinner, never a hole down to what is behind: its edge goes from one to the other)
+			float fill = 0.62 * bk.y - 0.004;
+			float hv = saturate(0.5 + (fill - under) * 7.0);
+			under = lerp(under, fill, hv) + hv * (1.0 - hv) * 0.0714;
+			float body = smoothstep(-0.026 - bkD[k].y, 0.058 + bkD[k].y, under);
+			float d = body * (0.62 + 10.0 * max(under, 0.0)) * bkB[k].w + 0.020 * smoothstep(0.42, 0.10, h);
 			d *= smoothstep(-0.07, 0.10, h + kEye / z + 0.02) * seen * fxp.y;
 			// The sky's light, from above and from the right. How its surface turns to it (what is there against what is a step
 			// towards the light: lit crowns, dark undersides and creases) and how deep in the bank it is.
 			float turn = 0.5, shaft = 0.5;
 			FX_BRANCH if (ex > 0.5) {
 				float2 st = float2(0.020, 0.026);
-				turn = saturate(0.50 + 12.0 * (bk.x - fogBank(q + st * z, h + st.y, z, float(k), t, det2).x - st.y));
+				turn = saturate(0.50 + 12.0 * (bk.x - fogBank(k, q + st * z, float2(p.x + st.x, h + st.y), z, ma, det2).x - st.y));
 				float2 ck = float2(P.x * 0.80 - P.y * 0.56 + P.z * 0.10, P.z * 0.55 - P.y * 0.16);
-				shaft = smoothstep(0.36, 0.72, TEXN(ck * 0.23 + float2(t * 0.0042, t * 0.0011)).r);
+				shaft = smoothstep(0.36, 0.72, TEXN(ck * 0.23 + float2(t * 0.0017, t * 0.00045)).r);
 			}
 			float shade = turn * exp(-max(bk.y, 0.0) * 3.2);
 			float3 cool = lerp(float3(0.235, 0.258, 0.300), float3(1.08, 1.12, 1.18) * phase * (0.78 + 0.40 * shaft), shade) * sky2.y;
@@ -400,7 +440,7 @@ void fogMarch(float2 fragpx, out float4 oa, out float4 ob, out float4 oc) {
 			d += tl * seen * (0.12 + 0.36 * turn);
 			d *= smoothstep(0.62, 0.44, h); // (gone before the height where the banks are no longer looked for: no line)
 			tl *= 0.45 + 0.70 * shade;
-			float3 col = lerp(cool, float3(0.95, 0.49, 0.21), saturate(tl * 1.5)) + float3(1.0, 0.50, 0.20) * tl * 0.35;
+			float3 col = lerp(cool, float3(1.00, 0.50, 0.20), saturate(tl * 1.6)) + float3(1.0, 0.50, 0.20) * tl * 0.35;
 			float ak = 1.0 - exp(-d * scr.w);
 			acc += tr * ak * col;
 			tr *= 1.0 - ak;
@@ -857,8 +897,8 @@ struct Level {
 	int sky_layers;  // 1 one drifting deck, 2 the near scud over it, 3 the shafts and the fine tearing too
 };
 constexpr Level kLevels[4] = {{0, {0, 0, 0}, 0, 0, {0, 0, 0, 0}, {0, 0}, 1, 0, 0, 0, 0, 0},
-                              {200, {1, 1, 1}, 2, 180, {80, 44, 30, 4}, {60, 16}, 2, 5, 1, 1, 480, 1},
-                              {256, {1, 1, 2}, 3, 270, {180, 100, 60, 8}, {100, 30}, 2, 10, 2, 1, 640, 2},
+                              {184, {1, 1, 1}, 2, 180, {80, 44, 30, 4}, {60, 16}, 2, 5, 1, 1, 480, 1},
+                              {240, {1, 1, 2}, 3, 270, {180, 100, 60, 8}, {100, 30}, 2, 10, 2, 1, 640, 2},
                               {540, {2, 3, 4}, 4, 360, {330, 180, 110, 14}, {140, 50}, 1, 16, 2, 1, 768, 3}};
 // (lanzador-fx2) How thick the fog is: 1 the look this was tuned for (about twice the first lanzador-fx's), 0.5 half.
 constexpr float kFogDensity = 1.0f;
@@ -890,6 +930,9 @@ struct alignas(16) Params {
 	float fgp[4];
 	float dst[4];
 	float emb[4];
+	float bank[4][FogFxBanks::kBanks][4];
+	float eddy[3][4];
+	float fld[4];
 };
 enum { kVsFull, kVsEmber, kPsNoise, kPsFog, kPsBright, kPsDown, kPsUp, kPsComp, kPsEmber, kPsSky, kShaders };
 const char* const kEntryName[kShaders] = {"vs_full", "vs_ember", "ps_noise", "ps_fog", "ps_bright", "ps_down", "ps_up", "ps_comp", "ps_ember", "ps_sky"};
@@ -1690,6 +1733,14 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 		g_t_drawn = t;
 		// The fog.
 		for (int i = 0; i < 3; i++) pm.fgp[i] = static_cast<float>(lv.steps[i]);
+		FogFxBanks::Now fog_now;
+		FogFxBanks::Make(t, lv.steps[0], lv.steps[1], lv.steps[2], &fog_now);
+		std::memcpy(pm.bank[0], fog_now.a, sizeof(fog_now.a));
+		std::memcpy(pm.bank[1], fog_now.b, sizeof(fog_now.b));
+		std::memcpy(pm.bank[2], fog_now.c, sizeof(fog_now.c));
+		std::memcpy(pm.bank[3], fog_now.d, sizeof(fog_now.d));
+		std::memcpy(pm.eddy, fog_now.eddy, sizeof(fog_now.eddy));
+		std::memcpy(pm.fld, fog_now.field, sizeof(fog_now.field));
 		pm.par[2] = static_cast<float>(std::fmod(static_cast<double>(g_frame / static_cast<unsigned>(lv.every)) * 0.61803398875, 1.0));
 		g_fog_at  = now;
 		pass(g_fogs[0].rtv, nullptr, g_fogs[0].w, g_fogs[0].h, kVsFull, kPsFog, false, nullptr, nullptr, 3, nullptr, g_fogs);
