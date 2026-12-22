@@ -33,6 +33,7 @@
 #endif
 #ifndef KYTY_TRANSLATOR_ID
 #define KYTY_TRANSLATOR_ID ""
+#define KYTY_TRANSLATOR_SOURCES ""
 #define KYTY_TRANSLATOR_ENV ""
 #endif
 #include "loader/systemContent.h"
@@ -1681,6 +1682,8 @@ struct PipelineCache::ProgramCache {
 	// translator (`git diff` of every source of the identity against each: empty; 22/12 04:04 to 21:30): this PC, driver and
 	// settings' too, its translations are this build's. It is taken, and verified as another build's (VerifyDiskCache).
 	static bool SameTranslatorKey(std::string_view key, const std::string& identity, uint32_t host_subgroup_size) {
+		// (The list is for these sources of the translator only: any change to it, and no older cache is taken.)
+		if (std::string_view(KYTY_TRANSLATOR_SOURCES) != "c67840cae171c3cc898a37cf7d7a51cd") return false;
 		static constexpr std::string_view Commits[] = {
 		    "00d83dbaaeaeefd5dee62ae5a0630b047f5b7ace",
 		    "099e441b31db975d2a34e649fa7509182fa24a33",

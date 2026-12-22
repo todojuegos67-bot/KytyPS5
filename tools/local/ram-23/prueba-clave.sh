@@ -19,6 +19,9 @@ cat <<'C'
 #include <string>
 #include <string_view>
 #include <vector>
+#ifndef KYTY_TRANSLATOR_SOURCES
+#define KYTY_TRANSLATOR_SOURCES "otro"
+#endif
 struct T {
 static constexpr uint32_t PrefetchCacheMagic = 0x5346504bu, PrefetchCacheVersion = 1;
 static std::string PrefetchCacheKeyTail(uint32_t s) { return "|features 123|subgroup " + std::to_string(s) + "|KYTY_LANE_LOCAL=|KYTY_CUBE_SEAM_FIX="; }
@@ -31,7 +34,7 @@ cat <<'C'
 int main(int, char** v) {
 	const std::string id = "PPSA01341|NVIDIA 1.2.3", rev = "deed5ee25f46c2e5a3dbe0e9a26557c13137c7fb", tail = T::PrefetchCacheKeyTail(32);
 	const std::string good = id + "|" + rev + "|91234567|133793824000000000" + tail;
-	uint64_t mal = 0, n = 0; const auto mira = [&](bool b, const char* q) { n++; if (!b && mal++ < 9) std::printf("  mal: %s\n", q); };
+	uint64_t mal = 0, n = 0; const auto mira = [&](bool b, const char* q) { n++; if (!b && mal++ < 3) std::printf("  mal: %s\n", q); };
 	mira(T::SameTranslatorKey(good, id, 32), "la suya");
 	mira(!T::SameTranslatorKey(good, id, 64), "otro subgrupo"); mira(!T::SameTranslatorKey(good, id + "x", 32), "otra tarjeta");
 	mira(!T::SameTranslatorKey(id + "|build abc" + tail, id, 32), "otra clave"); mira(!T::SameTranslatorKey("", id, 32) && !T::SameTranslatorKey(id, id, 32) && !T::SameTranslatorKey(id + tail, id, 32), "rota");
@@ -63,4 +66,6 @@ int main(int, char** v) {
 }
 C
 } > "$W/clave.cpp"
-g++ -std=c++20 -O1 -fsanitize=address,undefined "$W/clave.cpp" -o "$W/clave" && "$W/clave" "$W"
+F="$(sed -n 's/.*KYTY_TRANSLATOR_SOURCES) != "\([0-9a-f]*\)".*/\1/p' $P)"
+g++ -std=c++20 -O1 "$W/clave.cpp" -o "$W/clave" && if "$W/clave" "$W" > "$W/clave.txt"; then echo "MAL: se aprovecha con otro traductor"; exit 1; else echo "con otro traductor: ninguna cache vieja vale"; fi
+g++ -std=c++20 -O1 -fsanitize=address,undefined "-DKYTY_TRANSLATOR_SOURCES=\"$F\"" "$W/clave.cpp" -o "$W/clave" && "$W/clave" "$W"

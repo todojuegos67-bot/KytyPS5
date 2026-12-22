@@ -45,6 +45,10 @@ uno="$(id)"; echo '#define X 2' > "$W/src/local/nueva-b.h"; dos="$(id)"
 [ "$uno" != "$base" ] && [ "$uno" != "$dos" ] && di "una cabecera nueva a dos pasos cuenta" 1 || di "cabecera nueva" 0
 cp "$ROOT/src/graphics/shader/recompiler/ir/ShaderIR.h" "$W/src/graphics/shader/recompiler/ir/ShaderIR.h"
 [ "$(id 'Clang 20 Windows Release')" != "$base" ] && di "otro compilador la cambia" 1 || di "compilador" 0
+rm -rf "$W/lf"; cp -r "$W/src/graphics/shader" "$W/lf"; find "$W/src/graphics/shader" "$W/src/$P" -type f -exec sed -i 's/$/\r/' {} +
+[ "$(id)" = "$base" ] && di "con finales de linea CRLF, la misma" 1 || di "CRLF" 0
+rm -rf "$W/src/graphics/shader"; cp -r "$W/lf" "$W/src/graphics/shader"; cp "$ROOT/src/$P" "$W/src/$P"
+[ "$(sed -n 's/.*KYTY_TRANSLATOR_SOURCES) != "\([0-9a-f]*\)".*/\1/p' "$W/src/$P")" = "$(id > /dev/null; sed -n 's/#define KYTY_TRANSLATOR_SOURCES "\(.*\)"/\1/p' "$W/id.h")" ] && di "la lista de builds viejas es de estas fuentes" 1 || di "la lista de builds viejas ya no es de estas fuentes (se puede quitar)" 1
 # Lo que no se puede saber: sin identidad (y la cache va por el exe, como antes).
 [ -z "$(id 'Clang 19 Windows Release' '')" ] && di "sin git: vacia" 1 || di "sin git" 0
 cp "$W/src/$P" "$W/guarda"; sed -i '0,/\[traductor-id: fin\]/s///' "$W/src/$P"; [ -z "$(id)" ] && di "una marca sin cerrar: vacia" 1 || di "marca sin cerrar" 0
