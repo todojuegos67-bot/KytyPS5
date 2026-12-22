@@ -21,6 +21,7 @@
 #include "libs/controller.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/trophy.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 #include "loader/timer.h"
@@ -243,6 +244,8 @@ void Run(const RunOptions& options) {
 
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	Libs::InitAll(rt->Symbols());
+
+	Libs::Trophy::Preload(); // (trofeos-inicio, 23/12) Perdido al pasar al fork: sin esto solo se cargaban con el primer trofeo
 
 	LoadElf(options.elf);
 
