@@ -17,6 +17,8 @@
 
 #include "local/local-platform.h"
 #include "local/native-memory.h"
+#include "local/prestamo-vectores.h" // (render-22b) linea [prestamo] con KYTY_PRESTAMO=2
+#include "local/ruta-normal.h" // (render-22b) linea [ruta-normal] cada 10 s en el hilo de las lineas [ram]
 #include "local/ram-desglose.h" // (ram-desglose, 12-21) linea [ram-desglose] cada 30 s en el hilo de las lineas [ram]
 
 #if defined(_WIN32)
@@ -25,6 +27,8 @@
 #include <pdh.h>
 #include <psapi.h>
 #endif
+
+namespace Libs::Graphics::FrameGen { uint64_t GuestFlips(); } // (frame-gen.cpp)
 
 namespace Port::Metricas {
 
@@ -198,6 +202,12 @@ inline void StartMemoryThread() {
 		const uint32_t cada     = desglose ? std::max<uint32_t>(1, RamDesglose::Segundos() / 10) : 0;
 		for (uint32_t n = 1;; n++) {
 			SampleMemory();
+			RutaNormal::Informe(Libs::Graphics::FrameGen::GuestFlips());
+			if (Prestamo::Modo() == 2) // (KYTY_PRESTAMO=2: lo comprobado hasta ahora; distintas tiene que ser 0)
+				std::printf("[prestamo] comprobadas %llu, distintas %llu, con la memoria cambiando entre medias %llu\n",
+				            static_cast<unsigned long long>(Prestamo::g_comprobadas.load(std::memory_order_relaxed)),
+				            static_cast<unsigned long long>(Prestamo::g_distintas.load(std::memory_order_relaxed)),
+				            static_cast<unsigned long long>(Prestamo::g_movidas.load(std::memory_order_relaxed)));
 			if (desglose && n % cada == 0) RamDesglose::Pasada();
 			std::this_thread::sleep_for(std::chrono::seconds(10));
 		}

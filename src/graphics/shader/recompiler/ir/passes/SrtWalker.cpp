@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/ir/passes/LinearSrt.h"
 #include "live-census.h"
 #include "native-resource-runtime.h"
+#include "prestamo-vectores.h"
 
 #include <algorithm>
 #include <atomic>
@@ -593,7 +594,12 @@ private:
 // node for each IR value; entries are never evicted, including on hash collision.
 class EvaluationCache {
 public:
+	EvaluationCache() = default;
+	~EvaluationCache() { Prestamo::Devolver(m_entries); }
+	EvaluationCache(const EvaluationCache&)            = delete;
+	EvaluationCache& operator=(const EvaluationCache&) = delete;
 	void Reserve(size_t expected) {
+		if (m_entries.capacity() == 0) m_entries = Prestamo::Pedir<Entry>(); // (vacio: resize lo pone a cero)
 		m_entries.resize(std::bit_ceil(std::max<size_t>(16, expected * 2)));
 	}
 	bool Find(const Inst* inst, uint64_t& result) {
@@ -649,6 +655,9 @@ public:
 	          Value active_mask = {})
 	    : m_program(program), m_runtime(runtime), m_clean_flat_slots(clean_flat_slots),
 	      m_clean_evaluator(clean_evaluator), m_active_mask(active_mask.Resolve()) {}
+	~Evaluator() { Prestamo::Devolver(m_visiting); }
+	Evaluator(const Evaluator&)            = delete;
+	Evaluator& operator=(const Evaluator&) = delete;
 
 	bool Evaluate(Value value, uint32_t& result) {
 		uint64_t wide = 0;
@@ -685,6 +694,7 @@ private:
 		if (!m_reserved) {
 			// Most draws evaluate only the descriptor slice of a much larger IR.
 			m_cache.Reserve(std::min<size_t>(m_program.value_storage.size(), 256));
+			if (m_visiting.capacity() == 0) m_visiting = Prestamo::Pedir<const Inst*>();
 			m_visiting.reserve(std::min<size_t>(m_program.value_storage.size(), 64));
 			m_reserved = true;
 		}
@@ -1198,8 +1208,12 @@ static void EvaluateSourceActivity(const ResourcePlan& program, const SrtRuntime
     for(const auto& block:program.control_flow)
         for(const auto source:block.sources)active.at(source)=0u;
     if(program.control_flow.empty())return;
-    std::vector<uint8_t> visited(program.control_flow.size());
-    std::vector<uint32_t> pending{0};
+    Prestamo::Vector<uint8_t> visited_loan;
+    Prestamo::Vector<uint32_t> pending_loan;
+    auto& visited=visited_loan.v;
+    auto& pending=pending_loan.v;
+    visited.resize(program.control_flow.size());
+    pending.push_back(0u);
     while(!pending.empty()) {
         const auto index=pending.back();pending.pop_back();
         if(visited.at(index))continue;
@@ -1230,9 +1244,11 @@ bool EvaluateRuntimeSourcesImpl(const ResourcePlan& program, std::span<const uin
 	clean_runtime.read_memory = runtime.read_specialization_memory;
 	Evaluator            clean_evaluator(program, clean_runtime);
 	Evaluator            evaluator(program, runtime, clean_flat_slots, &clean_evaluator);
-	std::vector<uint8_t> active;
+	Prestamo::Vector<uint8_t> active_loan;
+	auto&                     active = active_loan.v;
 	if (evaluate_flat) EvaluateSourceActivity(program, runtime, clean_evaluator, active);
-	std::vector<DescriptorValue> evaluated;
+	Prestamo::Vector<DescriptorValue> evaluated_loan;
+	auto&                             evaluated = evaluated_loan.v;
 	evaluated.reserve(sources.size());
 	for (const auto source_index: sources) {
 		const auto* source = Source(program, source_index);
@@ -1250,7 +1266,8 @@ bool EvaluateRuntimeSourcesImpl(const ResourcePlan& program, std::span<const uin
 		}
 		evaluated.push_back(value);
 	}
-	std::vector<uint32_t> flattened;
+	Prestamo::Vector<uint32_t> flattened_loan;
+	auto&                      flattened = flattened_loan.v;
 	if (evaluate_flat) {
 		flattened.resize(program.srt_reads.size());
 		for (const auto& read: program.srt_reads) {
