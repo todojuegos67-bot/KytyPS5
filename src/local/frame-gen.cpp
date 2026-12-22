@@ -4588,7 +4588,12 @@ FgVivo::Modo ModoFgPedido() {
 	return modo;
 }
 
+// (rev-22) Entre AjusteParar y AjusteLista el motor viejo aun puede estar leyendo en la GPU las copias de profundidad y
+// movimiento de los fotogramas (DLSS-G las lee desde su cola): Kyty.Gpu no las suelta hasta que el swapchain viejo se fue.
+static std::atomic<bool> g_en_cambio {false};
+
 void AjusteParar(GraphicContext& graphics) {
+	g_en_cambio.store(true, std::memory_order_release);
 	// Desde aqui el hilo de render no recoge entradas ni el de flips cuenta con la FG (Enabled).
 	g_ready = false;
 	g_inputs_missing.store(0, std::memory_order_relaxed);
@@ -4692,6 +4697,7 @@ bool AjustePreparar(const FgVivo::Modo& modo) {
 }
 
 void AjusteLista() {
+	g_en_cambio.store(false, std::memory_order_release);
 	if (g_generate > 0) g_ready = true;
 }
 
@@ -4712,6 +4718,7 @@ bool AjusteMultiplicador(const FgVivo::Modo& modo) {
 
 void SoltarEntradas(GraphicContext& graphics, FrameInputs& inputs) {
 	if (inputs.depth.image == nullptr && inputs.motion.image == nullptr && inputs.ui.image == nullptr) return;
+	if (g_en_cambio.load(std::memory_order_acquire)) return; // (otra vuelta: el siguiente uso de este fotograma)
 	for (auto* view: {&inputs.depth_view, &inputs.motion_view, &inputs.ui_view}) {
 		if (*view != nullptr) graphics.device.destroyImageView(*view, nullptr);
 		*view = nullptr;
