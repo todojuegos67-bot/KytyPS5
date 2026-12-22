@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h" // (ram-23: PixelQuadOperations, the disk key)
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/LinearSrt.h"
@@ -27,6 +28,14 @@
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
 #include "kytyGitVersion.h"
+#if __has_include("kytyTranslatorId.h")
+#include "kytyTranslatorId.h" // (ram-23) KYTY_TRANSLATOR_ID, KYTY_TRANSLATOR_ENV: generate_translator_id.cmake
+#endif
+#ifndef KYTY_TRANSLATOR_ID
+#define KYTY_TRANSLATOR_ID ""
+#define KYTY_TRANSLATOR_SOURCES ""
+#define KYTY_TRANSLATOR_ENV ""
+#endif
 #include "loader/systemContent.h"
 #include "native-preparation-scratch.h"
 #include "native-resource-state.h"
@@ -1570,12 +1579,14 @@ struct PipelineCache::ProgramCache {
 	// (rtq2) With the IBL patch (KYTY_RTQ2_IBL=1) or the TAA patch (KYTY_ONDA_JUEGO=1) on, the code holding its signature
 	// gets another digest, as the old fork's disk key: its patched translation is made and kept beside the unpatched one
 	// (which stays for the patch off). Both off: the digest as it was (the user's cache untouched).
+	// [traductor-id: principio] (ram-23: what is between these marks counts in KYTY_TRANSLATOR_ID; five parts)
 	static uint64_t SourceDigest(std::span<const uint32_t> code, std::span<const uint32_t> back_code) {
 		uint64_t h = XXH3_64bits_withSeed(back_code.data(), back_code.size_bytes(), XXH3_64bits(code.data(), code.size_bytes()));
 		if (ShaderRecompiler::Rtq2Patch::TaaOn() && ShaderRecompiler::Rtq2Patch::HoldsTaaSignature(code)) h ^= 0x6f6e646133544141ull;
 		if (ShaderRecompiler::Rtq2Patch::IblOn() && ShaderRecompiler::Rtq2Patch::HoldsIblSignature(code)) h ^= 0x7274713249424c31ull;
 		return h;
 	}
+	// [traductor-id: fin]
 
 	// The shaders' translations kept between sessions (KYTY_PREFETCH_CACHE, default on; 0 off. Issue #200, after
 	// Psychowarden's patch): <game>.prefetch beside the static inputs holds their SPIR-V and plans, and <game>.prefetch.idx
@@ -1610,29 +1621,123 @@ struct PipelineCache::ProgramCache {
 	// settings the translation reads. Empty when the executable's file cannot be told. KYTY_PREFETCH_CACHE_BUILD=<id> (a
 	// development build's: tools/local/deck gives the translator sources' hash) stands for the executable: builds with
 	// the same translator keep the cache (a Steam Deck translates ~1,200 programs again otherwise, for minutes).
+	// (ram-23) KYTY_PREFETCH_TRADUCTOR (on unless 0: the executable, as before): the shader translator's identity
+	// (KYTY_TRANSLATOR_ID, generate_translator_id.cmake: a hash of every source a translation depends on) stands for the
+	// executable, with the values of the switches those sources read. A translation is a function of that code, those
+	// switches, the device's features and the recorded input, all in the key or the entry: another build of the same
+	// translator makes the same bytes. Checked, not only assumed: a new build's first session translates a sample again
+	// and compares it (VerifyDiskCache). Of the 73 commits of 20-22/12 five touched the translator; every one of them
+	// had made the 20,137 programs again (0.5-0.9 GB of RAM until the last was done, 3.5-7 minutes into the session).
+	static bool TranslatorKeyOn() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_PREFETCH_TRADUCTOR");
+			return std::string_view(KYTY_TRANSLATOR_ID).size() == 32 && (value == nullptr || value[0] != '0');
+		}();
+		return on;
+	}
+	// This executable (its revision, size and time); empty when its file cannot be told.
+	static std::string ExecutableId() {
+		const auto exe = LocalPlatform::ExecutablePath();
+		if (exe.empty()) return {};
+		std::error_code error;
+		const auto      path = Common::PathFromUtf8(exe);
+		const auto      size = std::filesystem::file_size(path, error);
+		if (error) return {};
+		const auto time = std::filesystem::last_write_time(path, error);
+		if (error) return {};
+		return fmt::format("{}|{}|{}", KYTY_GIT_REVISION, size, static_cast<int64_t>(time.time_since_epoch().count()));
+	}
 	static std::string PrefetchCacheKey(const std::string& identity, uint32_t host_subgroup_size) {
 		std::string build;
 		if (const char* id = std::getenv("KYTY_PREFETCH_CACHE_BUILD"); id != nullptr && *id != 0) {
 			build = fmt::format("build {}", id);
+		} else if (TranslatorKeyOn()) {
+			build = fmt::format("translator {}|storage bounds {}|pixel quads {}", KYTY_TRANSLATOR_ID,
+			                    ShaderRecompiler::DeviceStorageBufferBoundsSet() ? 1 : 0,
+			                    ShaderRecompiler::Spirv::PixelQuadOperations() ? 1 : 0);
+			std::string_view names = KYTY_TRANSLATOR_ENV;
+			while (!names.empty()) {
+				const auto        comma = names.find(',');
+				const std::string name(names.substr(0, comma));
+				const char*       value = std::getenv(name.c_str());
+				if (value != nullptr) build += fmt::format("|{}={}", name, value);
+				names = comma == std::string_view::npos ? std::string_view {} : names.substr(comma + 1);
+			}
 		} else {
-			const auto exe = LocalPlatform::ExecutablePath();
-			if (exe.empty()) return {};
-			std::error_code error;
-			const auto      path = Common::PathFromUtf8(exe);
-			const auto      size = std::filesystem::file_size(path, error);
-			if (error) return {};
-			const auto time = std::filesystem::last_write_time(path, error);
-			if (error) return {};
-			build = fmt::format("{}|{}|{}", KYTY_GIT_REVISION, size, static_cast<int64_t>(time.time_since_epoch().count()));
+			build = ExecutableId();
+			if (build.empty()) return {};
 		}
-		auto key = fmt::format("{}|{}|features {}|subgroup {}", identity, build,
-		                       ShaderRecompiler::Frontend::TranslatorFeatureSet(), host_subgroup_size);
+		return fmt::format("{}|{}{}", identity, build, PrefetchCacheKeyTail(host_subgroup_size));
+	}
+	static std::string PrefetchCacheKeyTail(uint32_t host_subgroup_size) {
+		auto tail = fmt::format("|features {}|subgroup {}", ShaderRecompiler::Frontend::TranslatorFeatureSet(), host_subgroup_size);
 		// (KYTY_CUBE_SEAM_FIX: las lecturas de cubos se traducen de otra forma con el apagado.)
 		for (const char* name: {"KYTY_LANE_LOCAL", "KYTY_PS_WAVE_OR", "KYTY_PS_WAVE64", "KYTY_COMPUTE_WAVE64", "KYTY_CUBE_SEAM_FIX"}) {
 			const char* value = std::getenv(name);
-			key += fmt::format("|{}={}", name, value != nullptr ? value : "");
+			tail += fmt::format("|{}={}", name, value != nullptr ? value : "");
 		}
-		return key;
+		return tail;
+	}
+	// (ram-23) A cache keyed by its executable (the builds before KYTY_TRANSLATOR_ID) whose commit is one of those with this
+	// translator (`git diff` of every source of the identity against each: empty; 22/12 04:04 to 21:30): this PC, driver and
+	// settings' too, its translations are this build's. It is taken, and verified as another build's (VerifyDiskCache).
+	static bool SameTranslatorKey(std::string_view key, const std::string& identity, uint32_t host_subgroup_size) {
+		// (The list is for these sources of the translator only: any change to it, and no older cache is taken.)
+		if (std::string_view(KYTY_TRANSLATOR_SOURCES) != "c67840cae171c3cc898a37cf7d7a51cd") return false;
+		static constexpr std::string_view Commits[] = {
+		    "00d83dbaaeaeefd5dee62ae5a0630b047f5b7ace",
+		    "099e441b31db975d2a34e649fa7509182fa24a33",
+		    "00a3189988ed037da559859c27a79e21899860e1",
+		    "deed5ee25f46c2e5a3dbe0e9a26557c13137c7fb",
+		    "4a91d79732a422840601105efad7df3a10bb5770",
+		    "753ea823edfef32d8fbb9b0640201149dd51bced",
+		    "996f22ca0688bd8ad5ed2ebced0690ebd91824e3",
+		    "2f626e7b54ae735b905a84ad5dcfdc08cd71736d",
+		    "d4a210bf698af6663c7a7c3e1f2d2d5132857370",
+		    "57588994990e25b5d1c0f7faa1a6b8c23acce879",
+		    "b7863b6386c5ccb9adc0945d81c22a1eee57f12e",
+		    "363044b711b2ae88e3e1427b05d133917378e9fb",
+		    "9509fb4161729efb3e4b953bc301637c8d75d5b9",
+		    "d3fa8e7970f08403fe2a9a9435c8fb6fd3da44e5",
+		    "3c764797c6d739dbbd4328637e334da9fabe4e88",
+		    "b0144ffdfb76fe135e5eca2d8e2a3a5ddccf5b4c",
+		};
+		const auto tail = PrefetchCacheKeyTail(host_subgroup_size);
+		if (!key.starts_with(identity + "|") || !key.ends_with(tail) || key.size() < identity.size() + 1 + tail.size()) return false;
+		const auto build = key.substr(identity.size() + 1, key.size() - identity.size() - 1 - tail.size());
+		const auto bar   = build.find('|');
+		return bar != std::string_view::npos && std::ranges::find(Commits, build.substr(0, bar)) != std::end(Commits) &&
+		       build.substr(bar).find_first_not_of("0123456789|-") == std::string_view::npos;
+	}
+	// The index again with this build's key and the entries after byte `entries` of `index` as they were: beside it, then in
+	// its place (`index` too). False: nothing changed.
+	static bool RekeyDiskIndex(const std::filesystem::path& path, const std::string& key, size_t entries, std::vector<uint8_t>& index) {
+		std::vector<uint8_t> bytes;
+		bytes.reserve(index.size() + key.size());
+		CachePut(bytes, PrefetchCacheMagic);
+		CachePut(bytes, PrefetchCacheVersion);
+		CachePut(bytes, static_cast<uint32_t>(key.size()));
+		bytes.insert(bytes.end(), key.begin(), key.end());
+		bytes.insert(bytes.end(), index.begin() + static_cast<std::ptrdiff_t>(entries), index.end());
+		auto made = path;
+		made += ".tmp";
+		std::error_code error;
+		{
+			std::ofstream out(made, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+			out.close();
+			if (!out) {
+				std::filesystem::remove(made, error);
+				return false;
+			}
+		}
+		std::filesystem::rename(made, path, error);
+		if (error) {
+			std::filesystem::remove(made, error);
+			return false;
+		}
+		index = std::move(bytes);
+		return true;
 	}
 
 	template <typename T>
@@ -1696,6 +1801,7 @@ struct PipelineCache::ProgramCache {
 	DiskCache disk;
 	bool      keep_disk_index = false; // (KYTY_RUTA; puesto antes de que nada abra la cache)
 
+	// [traductor-id: principio]
 	// An entry: its head (as CachedProgram), then its `modules` modules (EncodeModule).
 	static void EncodeHead(std::vector<uint8_t>& entry, const ProgramKey& key, uint64_t source, uint64_t code_words,
 	                       uint64_t inputs, const PlanPlace& plan, uint32_t modules) {
@@ -1762,6 +1868,7 @@ struct PipelineCache::ProgramCache {
 		}
 		return at == entry.size();
 	}
+	// [traductor-id: fin]
 
 	// An entry noted for the next save (one once a minute from here).
 	static void NoteDiskEntry(DiskCache& cache, std::vector<uint8_t> entry) {
@@ -1859,8 +1966,14 @@ struct PipelineCache::ProgramCache {
 		} else if (!CacheGet(index, at, magic) || magic != PrefetchCacheMagic || !CacheGet(index, at, version) ||
 		           version != PrefetchCacheVersion || !CacheGet(index, at, key_size) || index.size() - at < key_size) {
 			reason = "unreadable";
-		} else if (std::string_view(reinterpret_cast<const char*>(index.data()) + at, key_size) != disk.key) {
+		} else if (const std::string_view kept(reinterpret_cast<const char*>(index.data()) + at, key_size);
+		           kept != disk.key &&
+		           !(TranslatorKeyOn() && SameTranslatorKey(kept, identity, host_subgroup_size) && // (ram-23)
+		             RekeyDiskIndex(index_path, disk.key, at + key_size, index) && (key_size = static_cast<uint32_t>(disk.key.size())) != 0)) {
 			reason = "made by another build, GPU, driver or translation settings";
+		} else if (TranslatorKeyOn() && data_end > CacheMaxBytes) {
+			// (ram-23: kept across builds, it only grows, by the programs whose recorded inputs changed: ~2.3 GB when new.)
+			reason = "grown past its limit";
 		}
 		if (reason != nullptr) {
 			std::vector<uint8_t>().swap(index);
@@ -1884,6 +1997,7 @@ struct PipelineCache::ProgramCache {
 			disk.file = file;
 			disk.enabled.store(true, std::memory_order_relaxed);
 			disk.saved = std::chrono::steady_clock::now();
+			if (TranslatorKeyOn()) WriteCacheBuild(ExecutableId()); // (made by this build: nothing to verify later)
 			PipelineCacheLog("Shader prefetch cache: {} {}: every program translated and kept", Common::PathToString(index_path),
 			                 reason);
 			return disk;
@@ -1918,6 +2032,128 @@ struct PipelineCache::ProgramCache {
 		                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count(),
 		                 repaired ? "" : "; its index's torn end could not be cut off: nothing added this session");
 		return disk;
+	}
+
+	// (ram-23) The last build that made or verified the cache, in a file beside it (<game>.prefetch.build).
+	static constexpr uint64_t CacheMaxBytes = uint64_t {6} << 30u;
+	static void               WriteCacheBuild(const std::string& build) {
+		std::ofstream(PrefetchCachePath(".prefetch.build"), std::ios::binary | std::ios::trunc) << build;
+	}
+	static std::string ReadCacheBuild() {
+		std::string build;
+		if (std::ifstream in(PrefetchCachePath(".prefetch.build"), std::ios::binary); in)
+			build.assign(std::istreambuf_iterator<char>(in), {});
+		return build;
+	}
+	// (ram-23) The first session of another build with the same translator (TranslatorKeyOn): VerifySample of the groups the
+	// cache gave, spread over them all, translated again here (the prefetch's loader, before any is offered to the game) and
+	// compared with what it holds: the modules' SPIR-V, infos and specializations, the plan's size. All the same: this build
+	// is noted and later sessions trust it. One difference: none of the cache is used (every group pending again) and it is
+	// made again from nothing next session. About a second, once a build.
+	static constexpr size_t VerifySample = 32;
+	enum class Verdict { Same, Different, Untranslated };
+	Verdict VerifyGroup(const Prefetch& p, const Prefetch::Group& group, bool& plan_bytes_same) const {
+		size_t               at = 0;
+		std::vector<uint8_t> plan_bytes;
+		bool                 planned = false;
+		for (const auto index: group.records) {
+			LocalShaderWarmup::Record record;
+			LocalShaderWarmup::Reader reader {p.inputs.records[index]};
+			if (!LocalShaderWarmup::Visit(reader, record)) continue;
+			std::vector<uint32_t> user_data(record.user_data_count);
+			const auto            options = LocalShaderWarmup::Options(record, user_data);
+			try {
+				Common::RecoverableExitScope recoverable;
+				auto translated = ShaderRecompiler::TranslateProgram(record.code, options);
+				if (!planned) {
+					const auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program, PrefetchBuildsLinear());
+					planned         = ResourcePlanSerial::Save(plan, plan_bytes);
+				}
+				ShaderRecompiler::IR::CanonicalizeSpecialization(translated.program.info, record.specialization);
+				auto       result = ShaderRecompiler::CompileProgram(std::move(translated), options, record.specialization,
+				                                                     record.push_cursor);
+				const auto info   = std::move(result.program).TakeCompiledInfo();
+				if (at >= group.modules.size()) return Verdict::Different;
+				const auto& kept = group.modules[at++];
+				if (kept.spirv_words != result.spirv.size() ||
+				    kept.spirv_hash != XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t)) ||
+				    !ResourcePlanSerial::Same(kept.program, kept.specialization, info, record.specialization))
+					return Verdict::Different;
+				ShaderRecompiler::RecycleSpirv(std::move(result.spirv));
+			} catch (const Common::RecoverableExit&) {
+			}
+		}
+		if (at != group.modules.size()) return Verdict::Different;
+		if (at == 0) return Verdict::Untranslated;
+		if (planned != (group.plan_bytes != 0)) return Verdict::Different;
+		if (planned) {
+			std::vector<char>    packed(group.plan_bytes);
+			std::vector<uint8_t> bytes(group.plan_raw);
+			if (!LocalPlatform::ReadScratchFile(p.spill, group.plan_offset, packed.data(), packed.size()) ||
+			    XXH3_64bits(packed.data(), packed.size()) != group.plan_hash || !ZstdUnpack(packed, bytes.data(), bytes.size()) ||
+			    bytes.size() != plan_bytes.size())
+				return Verdict::Different;
+			// (Byte by byte too, told in the line only: the plan's structures have padding, whose bytes are anyone's.)
+			plan_bytes_same = bytes == plan_bytes;
+		}
+		return Verdict::Same;
+	}
+	// The groups of the cache to translate again: at most `sample` of `count`, the first and the last among them.
+	static std::vector<size_t> VerifyPicks(size_t count, size_t sample) {
+		std::vector<size_t> picks;
+		if (count == 0 || sample == 0) return picks;
+		const size_t n = std::min(count, sample);
+		for (size_t i = 0; i < n; ++i) picks.push_back(n == 1 ? 0 : i * (count - 1) / (n - 1));
+		return picks;
+	}
+	void VerifyDiskCache(Prefetch& p) {
+		if (!TranslatorKeyOn() || p.cache_loaded == 0) return;
+		const auto build = ExecutableId();
+		if (build.empty() || ReadCacheBuild() == build) return;
+		const auto                    begin = std::chrono::steady_clock::now();
+		std::vector<Prefetch::Group*> cached;
+		for (const auto& group: p.groups)
+			if (group->cached && !group->modules.empty()) cached.push_back(group.get());
+		size_t same = 0, plans = 0;
+		bool   different = false;
+		for (const auto pick: VerifyPicks(cached.size(), VerifySample)) {
+			if (p.stop.load(std::memory_order_relaxed)) return;
+			bool       plan_bytes = false;
+			const auto verdict    = VerifyGroup(p, *cached[pick], plan_bytes);
+			if (verdict == Verdict::Different) {
+				different = true;
+				PipelineCacheLog("Shader prefetch cache: program 0x{:016x} translates otherwise with this build", cached[pick]->key.hash);
+				break;
+			}
+			same++;
+			plans += plan_bytes ? 1 : 0;
+		}
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
+		if (!different) {
+			WriteCacheBuild(build);
+			PipelineCacheLog("Shader prefetch cache: another build's with the same translator ({}): {} programs translated again and "
+			                 "compared, all the same ({} plans byte for byte) in {} ms: kept (KYTY_PREFETCH_TRADUCTOR=0: every build "
+			                 "translates all again)",
+			                 KYTY_TRANSLATOR_ID, same, plans, ms);
+			return;
+		}
+		for (const auto& group: p.groups) {
+			if (!group->cached) continue;
+			group->modules.clear();
+			group->plan_offset = group->plan_hash = 0;
+			group->plan_bytes = group->plan_raw = 0;
+			group->plan_linear_dropped          = false;
+			group->cached                       = false;
+			group->state.store(Prefetch::Pending, std::memory_order_relaxed);
+		}
+		p.cache_loaded = 0;
+		disk.enabled.store(false, std::memory_order_relaxed); // (nothing added: made again next session)
+		std::error_code error;
+		std::filesystem::remove(PrefetchCachePath(".prefetch.idx"), error);
+		std::filesystem::remove(PrefetchCachePath(".prefetch.build"), error);
+		PipelineCacheLog("Shader prefetch cache: not this build's translations ({} the same before): every program translated "
+		                 "again, the cache made again next session",
+		                 same);
 	}
 
 	// The prefetch's groups listed for the same code and inputs taken as translated (its loader thread: the groups made,
@@ -2169,6 +2405,7 @@ struct PipelineCache::ProgramCache {
 				p.spill_owned = false;
 				p.spill_end.store(cache.end.load(std::memory_order_relaxed), std::memory_order_relaxed);
 				p.cache_loaded = ApplyDiskCache(p);
+				VerifyDiskCache(p); // (ram-23)
 			}
 			ReleaseDiskIndex();
 			if (p.spill == 0) p.spill = LocalPlatform::OpenScratchFile();
@@ -2197,6 +2434,9 @@ struct PipelineCache::ProgramCache {
 				uint64_t bytes = p.inputs.records.capacity() * sizeof(std::vector<uint32_t>);
 				for (const auto& words: p.inputs.records) bytes += words.capacity() * sizeof(uint32_t);
 				RamEmulador::Pon(RamEmulador::EntradasPrefetch, bytes);
+				// (ram-23) Those of the programs the cache gave are read no more.
+				for (const auto& group: p.groups)
+					if (group->state.load(std::memory_order_relaxed) == Prefetch::Done) ReleaseInputs(p, *group);
 			}
 			PipelineCacheLog("Shader prefetch: {} programs ({} inputs, {} of them recorded play's; {} recorded first) to "
 			                 "translate on {} threads ({} after the recorded ones), loaded in {} ms",
@@ -2234,6 +2474,24 @@ struct PipelineCache::ProgramCache {
 		return index <= (count - 1) / 2 ? 2 * index : 2 * (count - 1 - index) + 1;
 	}
 
+	// (ram-23) A group's recorded inputs (its programs' code: ~208 MiB in all) out of memory once translated, not all at the
+	// end: each record is one group's, read by its translation alone (RunGroup's owner), and by the loader before `ready`.
+	// KYTY_PREFETCH_SUELTA=0: all at the end, as before.
+	static void ReleaseInputs(Prefetch& p, const Prefetch::Group& group) {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_PREFETCH_SUELTA");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (!on) return;
+		uint64_t bytes = 0;
+		for (const auto index: group.records) {
+			auto& words = p.inputs.records[index];
+			bytes += words.capacity() * sizeof(uint32_t);
+			std::vector<uint32_t>().swap(words);
+		}
+		RamEmulador::Bytes()[RamEmulador::EntradasPrefetch].fetch_sub(bytes, std::memory_order_relaxed);
+	}
+
 	void PrefetchWork(uint32_t worker) {
 		LocalPlatform::SetThreadName("Kyty.Prefetch");
 		LocalPlatform::MakeBackgroundThread(std::getenv("KYTY_RENDER_CPUS"));
@@ -2254,6 +2512,7 @@ struct PipelineCache::ProgramCache {
 			for (auto state = group.state.load(std::memory_order_acquire); state == Prefetch::Running;
 			     state      = group.state.load(std::memory_order_acquire))
 				group.state.wait(Prefetch::Running, std::memory_order_acquire);
+			ReleaseInputs(p, group); // (ram-23: one the game translated itself; the others are empty already)
 			if (p.finished.fetch_add(1, std::memory_order_relaxed) + 1 == p.groups.size()) {
 				PipelineCacheLog("Shader prefetch: all {} programs translated ({} of them before: the prefetch cache), {} MiB "
 				                 "of SPIR-V made ({} MiB compressed in the file)",
@@ -2308,6 +2567,7 @@ struct PipelineCache::ProgramCache {
 		auto expected = static_cast<uint8_t>(Prefetch::Pending);
 		if (!group.state.compare_exchange_strong(expected, Prefetch::Running, std::memory_order_acq_rel)) return false;
 		PrefetchTranslate(group);
+		ReleaseInputs(p, group); // (ram-23)
 		AddGroupMemory(p, group);
 		SpillPlan(p, group);
 		NotePrefetchCache(group);
@@ -2380,6 +2640,7 @@ struct PipelineCache::ProgramCache {
 		if (!WritePlan(p, group) && !PrefetchBuildsLinear() && !group.plan->linear_srt)
 			ShaderRecompiler::IR::BuildLinearSrtPlan(*group.plan);
 	}
+	// [traductor-id: principio]
 	bool WritePlan(Prefetch& p, Prefetch::Group& group) {
 		std::vector<uint8_t> bytes;
 		if (!ResourcePlanSerial::Save(*group.plan, bytes) || bytes.size() > UINT32_MAX) return false;
@@ -2402,6 +2663,7 @@ struct PipelineCache::ProgramCache {
 		p.spilled_plan_bytes.fetch_add(packed_size, std::memory_order_relaxed);
 		return true;
 	}
+	// [traductor-id: fin]
 	// The plan SpillPlan wrote, back in the group (render thread, the group taken over); false when it cannot be read.
 	bool LoadSpilledPlan(Prefetch::Group& group) {
 		if (group.plan || group.plan_bytes == 0) return group.plan != nullptr;
@@ -2446,6 +2708,7 @@ struct PipelineCache::ProgramCache {
 	}
 
 	// What PrepareWarmJob does for a recorded input, for each of the program's.
+	// [traductor-id: principio]
 	void PrefetchTranslate(Prefetch::Group& group) {
 		auto& p = *prefetch;
 		for (const auto index: group.records) {
@@ -2482,6 +2745,7 @@ struct PipelineCache::ProgramCache {
 			}
 		}
 	}
+	// [traductor-id: fin]
 
 	// The prefetched translation of the program `lookup_key` names, met for the first time: taken over
 	// once done (waiting for it when a worker translates it now), else null and left to the caller.
@@ -3515,6 +3779,7 @@ struct PipelineCache::ProgramCache {
 	// A record translated (`cache`, the shader cache: taken from it where it lists the translation, else kept in it).
 	// (`keep` false, KYTY_RUTA: la cache solo se lee; lo traducido aqui no se escribe en ella - con el prefetch en marcha
 	// sus bytes van detras de los de el, que parten de cache.end.)
+	// [traductor-id: principio]
 	static std::unique_ptr<WarmJob> PrepareWarmJob(vk::Device device, std::span<const uint32_t> saved, DiskCache* cache,
 	                                               bool keep = true) {
 		auto                      job = std::make_unique<WarmJob>();
@@ -3636,6 +3901,7 @@ struct PipelineCache::ProgramCache {
 		if (EncodeModule(entry, job.info, record.specialization, place)) NoteDiskEntry(cache, std::move(entry));
 		return StoredModule(cache.file, options, place);
 	}
+	// [traductor-id: fin]
 
 	// The module of a job whose record is skipped.
 	static void DropWarmJob(vk::Device device, WarmJob& job) {

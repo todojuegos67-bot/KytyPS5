@@ -12,6 +12,10 @@ constexpr uint64_t TRACKER_PAGE_SIZE    = 4ull * 1024ull;
 constexpr uint64_t TRACKER_REGION_SIZE  = 4ull * 1024ull * 1024ull;
 constexpr uint64_t TRACKER_ADDRESS_SIZE = 1ull << 40u;
 constexpr size_t   TRACKER_REGION_PAGES = TRACKER_REGION_SIZE / TRACKER_PAGE_SIZE;
+// (ram-23) The page of the BDA table (BufferCache::CACHING_PAGEBITS), here for the shader translator: with bufferCache.h
+// included, its identity (src/generate_translator_id.cmake) changed with every edit of the renderer's headers.
+constexpr uint64_t BDA_TABLE_PAGE_BITS = 14;
+constexpr uint64_t BDA_TABLE_PAGE_SIZE = uint64_t {1} << BDA_TABLE_PAGE_BITS;
 
 struct GuestRange {
 	uint64_t address = 0;

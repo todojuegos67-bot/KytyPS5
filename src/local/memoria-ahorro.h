@@ -36,6 +36,12 @@
 //     mayor hueco con el que se reutilizo, para saber cuanto hace falta.
 //  6. Buferes de trabajo del destile (guardados hasta 1/32 del presupuesto, sin plazo): KYTY_DESTILE_OCIO_S=<s> (0 = como
 //     antes: aun sin medir cuanto guardan; la linea lo dice) suelta los que llevan s segundos sin uso, menos 64 MiB.
+// (ram-23) Vuelven a como estaban antes de mem-22, por lo que ahorraban frente a lo que costaban:
+//  - (4) KYTY_CACHE_DRIVER_MB, ahora 0. En la primera partida con la cache vaciada (log 20261222-200949-871) el hilo de render
+//    espero al compilador del driver 5833 ms en 11 fotogramas lentos (7 de mas de 50 ms: 224-3328), contra 34-53 ms en los logs
+//    20261222-001148-755 y 20261221-193814-207 con ella llena. Los tirones valen mas que sus 377 MiB.
+//  - (3) los bloques de 16 MiB del pool de texturas de video en tarjetas de 8 GB, ahora los de 64: ahorraban como mucho 51 MiB de
+//    video (0 en ese log, el pool ni se hizo) y piden memoria al driver mas a menudo.
 // Lineas: [mem-22] al arrancar (los interruptores) y [vram-duenos] cada 10 s. Puro (sin Vulkan): tests/MemoriaAhorroTests.cpp.
 #ifndef EMULATOR_SRC_LOCAL_MEMORIA_AHORRO_H_
 #define EMULATOR_SRC_LOCAL_MEMORIA_AHORRO_H_
@@ -72,8 +78,8 @@ inline uint64_t TexturaBloque() {
 }
 constexpr uint64_t VideoGrande = 12288 * MiB; // (por debajo, small_video_memory de vma.cpp)
 // El bloque del pool de las que van a video (`antes`: el de siempre). `presupuesto`: el de la tarjeta; `texto`: el entorno.
-inline uint64_t BloqueVideo(const char* texto, uint64_t antes, uint64_t presupuesto) {
-	const uint64_t n = Numero(texto, presupuesto <= 7680 * MiB ? 16 : 0, 4, 256) * MiB;
+inline uint64_t BloqueVideo(const char* texto, uint64_t antes, uint64_t /*presupuesto*/) {
+	const uint64_t n = Numero(texto, 0, 4, 256) * MiB;
 	return n == 0 ? antes : std::min(n, antes);
 }
 inline uint64_t CacheDriver() {

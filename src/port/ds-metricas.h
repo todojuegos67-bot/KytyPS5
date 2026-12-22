@@ -19,6 +19,7 @@
 #include "local/native-memory.h"
 #include "local/ram-desglose.h" // (ram-desglose, 12-21; mem-22: solo con KYTY_RAM_DESGLOSE=1, en su hilo)
 #include "local/ram-vistas.h" // (mem-22) lo que Windows cuenta dos veces, en su hilo
+#include "local/ram-minuto.h"
 #include "local/prestamo-vectores.h" // (render-22b) linea [prestamo] con KYTY_PRESTAMO=2
 #include "local/ruta-normal.h" // (render-22b) linea [ruta-normal] cada 10 s en el hilo de las lineas [ram]
 
@@ -197,6 +198,7 @@ inline void StartMemoryThread() {
 	if (!On() || started.exchange(true)) return;
 	RamDesglose::Arranca();
 	RamVistas::Arranca();
+	RamMinuto::Arranca(); // (ram-23)
 	std::thread([] {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 		for (;;) {

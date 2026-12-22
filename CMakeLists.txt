@@ -156,8 +156,17 @@ add_custom_target(KytyGitVersion
 		-D GIT_EXECUTABLE=${GIT_EXECUTABLE}
 		-D GIT_WORKING_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}
 		-P ${KYTY_SOURCE_DIR}/generate_version.cmake
-	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyGitVersion.h
-	COMMENT "Generate kytyGitVersion.h"
+	# (ram-23) The shader translator's identity (KYTY_TRANSLATOR_ID): the prefetch cache's key instead of the commit.
+	COMMAND ${CMAKE_COMMAND}
+		-D SOURCE_DIR=${KYTY_SOURCE_DIR}
+		-D OUTPUT_FILE=${PROJECT_BINARY_DIR}/kytyTranslatorId.h
+		-D GIT_EXECUTABLE=${GIT_EXECUTABLE}
+		-D GIT_WORKING_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}
+		-D "COMPILER=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_NAME} ${CMAKE_BUILD_TYPE}"
+		-P ${KYTY_SOURCE_DIR}/generate_translator_id.cmake
+	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyGitVersion.h ${PROJECT_BINARY_DIR}/kytyTranslatorId.h
+	COMMENT "Generate kytyGitVersion.h and kytyTranslatorId.h"
+	VERBATIM
 )
 
 # (precomp-causa) pass-states.json inside kyty_shader_precompile.exe (static-seeds.cpp EmbeddedStates): the release's zip of
